@@ -135,6 +135,8 @@ pub struct FileView {
     pub progress: u64,
     pub included: bool,
     pub kind: FileKind,
+    /// `0` = skipped/excluded, `1` = normal, `2` = high priority (download first).
+    pub priority: u8,
 }
 
 #[derive(Serialize)]
@@ -231,6 +233,18 @@ pub struct Engine {
     user_paused: Mutex<HashSet<String>>,
     /// `adopt_window`un ilk başarısız denemesi (zaman aşımı iletisi için).
     adopt_started: Mutex<HashMap<usize, std::time::Instant>>,
+    /// Per-file download priority overrides (`info_hash -> file_idx -> 2` for High).
+    file_priorities: Mutex<HashMap<String, HashMap<usize, u8>>>,
+    /// Torrents downloading sequentially (`sequential.json`).
+    sequential_torrents: Mutex<HashSet<String>>,
+    /// Disk-missing errors for paused/stopped torrents.
+    missing_errors: Mutex<HashMap<usize, String>>,
+    /// Hash of the last applied piece mask per torrent id (avoids redundant `set_selected_pieces`).
+    last_priority_hash: Mutex<HashMap<usize, u64>>,
+    /// Cached sequential lookahead window per torrent id for hysteresis.
+    last_sequential_window: Mutex<HashMap<usize, (usize, usize, usize)>>,
+    /// Cumulative uploaded bytes persisted across pause/resume & restart (`uploaded.json`).
+    uploaded_base: Mutex<HashMap<String, u64>>,
 }
 
 fn load_json_set(path: &Path) -> HashSet<String> {
@@ -410,9 +424,58 @@ impl Engine {
             window_errors: Default::default(),
             adopted: Default::default(),
             settle_locks: Default::default(),
+            file_priorities: Mutex::new(
+                std::fs::read(data_dir.join("priorities.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
+            sequential_torrents: Mutex::new(load_json_set(&data_dir.join("sequential.json"))),
+            missing_errors: Default::default(),
+            last_priority_hash: Default::default(),
+            last_sequential_window: Default::default(),
+            uploaded_base: Mutex::new(
+                std::fs::read(data_dir.join("uploaded.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
         });
         if window_mode {
             engine.spawn_window_maintainer();
+        }
+        {
+            let weak = Arc::downgrade(&engine);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let Some(p_eng) = weak.upgrade() else { break };
+                    let ids: Vec<usize> = {
+                        let map = p_eng.file_priorities.lock().unwrap_or_else(|e| e.into_inner());
+                        let seq = p_eng.sequential_torrents.lock().unwrap_or_else(|e| e.into_inner());
+                        if map.is_empty() && seq.is_empty() {
+                            Vec::new()
+                        } else {
+                            p_eng.session.with_torrents(|it| {
+                                it.filter_map(|(id, h)| {
+                                    let ih = h.shared().info_hash.as_string();
+                                    let st = h.stats();
+                                    let has_high = map.get(&ih).is_some_and(|m| m.values().any(|&v| v == 2));
+                                    let is_seq = seq.contains(&ih);
+                                    ((has_high || is_seq)
+                                        && !is_all_included_finished(h, &st)
+                                        && !matches!(st.state, TorrentStatsState::Paused))
+                                    .then_some(id)
+                                })
+                                .collect()
+                            })
+                        }
+                    };
+                    for id in ids {
+                        let _ = p_eng.apply_priorities(id).await;
+                    }
+                }
+            });
         }
         Ok(engine)
     }
@@ -420,7 +483,70 @@ impl Engine {
     /// Oturumu durdurur (torrent'ler duraklatılır, ağ görevleri biter). Veriler ve oturum kaydı
     /// yerinde kalır; aynı `data_dir` ile yeniden başlatınca torrent'ler geri gelir.
     pub async fn shutdown(&self) {
+        let live_snapshots: Vec<(String, u64)> = self.session.with_torrents(|it| {
+            it.map(|(_, h)| (h.shared().info_hash.as_string(), h.stats().uploaded_bytes)).collect()
+        });
+        let mut changed = false;
+        {
+            let mut base = self.uploaded_base.lock().unwrap_or_else(|e| e.into_inner());
+            for (hash, cur) in live_snapshots {
+                if cur > 0 {
+                    let entry = base.entry(hash).or_insert(0);
+                    *entry = entry.saturating_add(cur);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let path = self.data_dir.join("uploaded.json");
+            let bytes = {
+                let map = self.uploaded_base.lock().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_vec_pretty(&*map).ok()
+            };
+            if let Some(b) = bytes {
+                let _ = tokio::task::spawn_blocking(move || crate::history::write_atomic_sync(&path, &b, "uploaded.json")).await;
+            }
+        }
         self.session.stop().await;
+    }
+
+    fn save_uploaded(&self) {
+        let path = self.data_dir.join("uploaded.json");
+        let bytes = {
+            let map = self.uploaded_base.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_vec_pretty(&*map).ok()
+        };
+        if let Some(b) = bytes {
+            crate::history::write_atomic_bg(path, b, "uploaded.json");
+        }
+    }
+
+    fn forget_uploaded(&self, hash: &str) {
+        if self.uploaded_base.lock().unwrap_or_else(|e| e.into_inner()).remove(hash).is_some() {
+            self.save_uploaded();
+        }
+    }
+
+    fn total_uploaded(&self, info_hash: &str, live_uploaded: u64) -> u64 {
+        self.uploaded_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(info_hash)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(live_uploaded)
+    }
+
+    pub fn total_uploaded_for(&self, info_hash: &str) -> u64 {
+        let live = self.session.with_torrents(|it| {
+            for (_, h) in it {
+                if h.shared().info_hash.as_string() == info_hash {
+                    return h.stats().uploaded_bytes;
+                }
+            }
+            0
+        });
+        self.total_uploaded(info_hash, live)
     }
 
     pub fn settings(&self) -> Settings {
@@ -573,6 +699,17 @@ impl Engine {
         f(&mut s);
         crate::history::write_atomic(&self.settings_path, &serde_json::to_vec_pretty(&*s)?)?;
         Ok(())
+    }
+
+    /// Like [`Engine::accept`], optionally overriding the output directory for a non-preview pending torrent before sending files.
+    pub fn choose_in(&self, key: u64, files: Vec<usize>, output_dir: Option<PathBuf>) -> anyhow::Result<()> {
+        if let Some(dir) = output_dir.filter(|p| !p.as_os_str().is_empty()) {
+            let mut list = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = list.iter_mut().find(|p| p.key == key) {
+                p.options.dir = Some(dir);
+            }
+        }
+        self.accept(key, Some(files), None, "")
     }
 
     /// Seçim penceresinden gelen dosyalar; beklemedeki eklemeyi sürdürür.
@@ -972,17 +1109,222 @@ impl Engine {
         });
     }
 
+    pub fn file_priority(&self, info_hash: &str, idx: usize, included: bool) -> u8 {
+        if !included {
+            return 0;
+        }
+        self.file_priorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(info_hash)
+            .and_then(|m| m.get(&idx).copied())
+            .filter(|&p| p == 2)
+            .unwrap_or(1)
+    }
+
+    fn save_priorities(&self) {
+        let path = self.data_dir.join("priorities.json");
+        let bytes = {
+            let map = self.file_priorities.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_vec_pretty(&*map).ok()
+        };
+        if let Some(b) = bytes {
+            crate::history::write_atomic_bg(path, b, "priorities.json");
+        }
+    }
+
+    pub fn is_sequential(&self, info_hash: &str) -> bool {
+        self.sequential_torrents.lock().unwrap_or_else(|e| e.into_inner()).contains(info_hash)
+    }
+
+    fn save_sequential(&self) {
+        let path = self.data_dir.join("sequential.json");
+        let list: Vec<String> = self
+            .sequential_torrents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&list) {
+            crate::history::write_atomic_bg(path, b, "sequential.json");
+        }
+    }
+
+    pub async fn set_sequential(&self, id: usize, on: bool) -> anyhow::Result<()> {
+        let handle = self.handle(id)?;
+        let info_hash = handle.shared().info_hash.as_string();
+        let changed = {
+            let mut set = self.sequential_torrents.lock().unwrap_or_else(|e| e.into_inner());
+            if on { set.insert(info_hash) } else { set.remove(&info_hash) }
+        };
+        if changed {
+            self.save_sequential();
+        }
+        self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.apply_priorities(id).await
+    }
+
+    pub async fn apply_priorities(&self, id: usize) -> anyhow::Result<()> {
+        let handle = self.handle(id)?;
+        let Some(meta) = handle.metadata.load_full() else {
+            return Ok(());
+        };
+        let total_pieces = meta.info.lengths().total_pieces() as usize;
+        let piece_len = meta.info.lengths().default_piece_length() as u64;
+        if total_pieces == 0 || piece_len == 0 {
+            return Ok(());
+        }
+        let info_hash = handle.shared().info_hash.as_string();
+        let only = handle.only_files();
+        let stats = handle.stats();
+        let prios = self
+            .file_priorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&info_hash)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut high_unfinished = Vec::new();
+        let mut all_included = Vec::new();
+        for (idx, fi) in meta.file_infos.iter().enumerate() {
+            let inc = only.as_ref().is_none_or(|o| o.contains(&idx));
+            if !inc {
+                continue;
+            }
+            all_included.push((fi.offset_in_torrent, fi.len));
+            let done = stats.file_progress.get(idx).copied().unwrap_or(0);
+            if prios.get(&idx).copied() == Some(2) && done < fi.len {
+                high_unfinished.push((fi.offset_in_torrent, fi.len));
+            }
+        }
+        let target = if high_unfinished.is_empty() { &all_included } else { &high_unfinished };
+        let selected = if self.is_sequential(&info_hash) {
+            let have: Vec<bool> = match librqbit::api::Api::new(self.session.clone(), None)
+                .api_dump_haves(librqbit::api::TorrentIdOrHash::Id(id))
+            {
+                Ok((bf, n)) => (0..total_pieces).map(|i| i < n as usize && bf.get(i).is_some_and(|v| *v)).collect(),
+                Err(_) => vec![false; total_pieces],
+            };
+            let prev_win = self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied();
+            if let Some((f_start, w_end, w_len)) = prev_win
+                && !should_slide_sequential_window(f_start, w_end, w_len, &have)
+            {
+                return Ok(());
+            }
+            let (mask, next_win) = compute_sequential_mask_with_window(total_pieces, piece_len, target, &have);
+            if let Some(nw) = next_win {
+                self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).insert(id, nw);
+            } else {
+                self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            }
+            mask
+        } else {
+            let mut sel = vec![false; total_pieces];
+            for &(offset, len) in target {
+                if len == 0 {
+                    continue;
+                }
+                let first = (offset / piece_len) as usize;
+                let last = ((offset + len).div_ceil(piece_len).max(first as u64 + 1) as usize).min(total_pieces);
+                for slot in sel.iter_mut().take(last).skip(first.min(total_pieces)) {
+                    *slot = true;
+                }
+            }
+            sel
+        };
+        if !selected.iter().any(|&s| s) {
+            return Ok(());
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        selected.hash(&mut hasher);
+        let mask_hash = hasher.finish();
+        if self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied() == Some(mask_hash) {
+            return Ok(());
+        }
+        if handle.set_selected_pieces(&selected).is_ok() {
+            self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).insert(id, mask_hash);
+        }
+        Ok(())
+    }
+
+    pub async fn set_file_priority(&self, id: usize, file_idx: usize, priority: u8) -> anyhow::Result<()> {
+        self.set_file_priorities(id, &[(file_idx, priority)]).await
+    }
+
+    pub async fn set_file_priorities(&self, id: usize, updates: &[(usize, u8)]) -> anyhow::Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let handle = self.handle(id)?;
+        handle.wait_until_initialized().await?;
+        let Some(meta) = handle.metadata.load_full() else {
+            anyhow::bail!("metadata is not ready yet");
+        };
+        let file_count = meta.file_infos.len();
+        for &(file_idx, priority) in updates {
+            anyhow::ensure!(file_idx < file_count, "file index out of range");
+            anyhow::ensure!(priority <= 2, "priority must be 0, 1 or 2");
+        }
+        let info_hash = handle.shared().info_hash.as_string();
+        let prev_included: HashSet<usize> = match handle.only_files() {
+            Some(v) => v.into_iter().collect(),
+            None => (0..file_count).collect(),
+        };
+        let mut included = prev_included.clone();
+        let mut any_prioritized = false;
+        for &(file_idx, priority) in updates {
+            if priority == 0 {
+                included.remove(&file_idx);
+            } else {
+                included.insert(file_idx);
+                any_prioritized = true;
+            }
+        }
+        anyhow::ensure!(!included.is_empty(), "at least one file must stay selected");
+        let changed_included = included != prev_included;
+        {
+            let mut map = self.file_priorities.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(info_hash.clone()).or_default();
+            for &(file_idx, priority) in updates {
+                if priority == 2 {
+                    entry.insert(file_idx, 2);
+                } else {
+                    entry.remove(&file_idx);
+                }
+            }
+            if entry.is_empty() {
+                map.remove(&info_hash);
+            }
+        }
+        self.save_priorities();
+        if changed_included {
+            self.session.update_only_files(&handle, &included).await?;
+            self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if any_prioritized && matches!(handle.stats().state, TorrentStatsState::Paused) {
+                self.session.unpause(&handle).await?;
+                self.set_user_paused(&info_hash, false);
+            }
+        }
+        self.apply_priorities(id).await?;
+        Ok(())
+    }
+
     /// Dosyayı indirme kümesine ekler (oynatmadan önce) veya kümeyi baştan belirler.
     pub async fn select_files(&self, id: usize, files: &[usize], replace: bool) -> anyhow::Result<()> {
         let handle = self.handle(id)?;
-        let mut set: HashSet<usize> = if replace {
-            HashSet::new()
-        } else {
-            match handle.only_files() {
-                Some(v) => v.into_iter().collect(),
-                None => return Ok(()), // zaten hepsi indiriliyor
-            }
+        handle.wait_until_initialized().await?;
+        let file_count = handle.metadata.load_full().map(|m| m.file_infos.len()).unwrap_or(0);
+        let prev_set: HashSet<usize> = match handle.only_files() {
+            Some(v) => v.into_iter().collect(),
+            None if !replace => return Ok(()),
+            None => (0..file_count).collect(),
         };
+        let mut set: HashSet<usize> = if replace { HashSet::new() } else { prev_set.clone() };
         let before = set.len();
         set.extend(files.iter().copied());
         if !replace && set.len() == before {
@@ -991,9 +1333,34 @@ impl Engine {
         if set.is_empty() {
             anyhow::bail!("en az bir dosya seçilmeli");
         }
-        handle.wait_until_initialized().await?;
+        let added_any = set.iter().any(|idx| !prev_set.contains(idx));
         self.session.update_only_files(&handle, &set).await?;
-        // Daraltılan seçim pencere denetleyicisinde önbellekte kalmasın: bir sonraki tick yeniden gönderir.
+        self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if added_any && matches!(handle.stats().state, TorrentStatsState::Paused) {
+            self.session.unpause(&handle).await?;
+            self.set_user_paused(&handle.shared().info_hash.as_string(), false);
+        }
+        if replace {
+            let info_hash = handle.shared().info_hash.as_string();
+            let removed = {
+                let mut map = self.file_priorities.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = map.get_mut(&info_hash) {
+                    let before = entry.len();
+                    entry.retain(|idx, _| set.contains(idx));
+                    let changed = entry.len() != before;
+                    if entry.is_empty() {
+                        map.remove(&info_hash);
+                    }
+                    changed
+                } else {
+                    false
+                }
+            };
+            if removed {
+                self.save_priorities();
+            }
+        }
         let b = self.buffering.clone();
         let _ = tokio::task::spawn_blocking(move || b.reset_selection(id)).await;
         Ok(())
@@ -1024,9 +1391,205 @@ impl Engine {
     }
 
     pub fn trackers(&self, id: usize) -> anyhow::Result<Vec<String>> {
-        let mut urls: Vec<_> = self.handle(id)?.shared().trackers.iter().map(ToString::to_string).collect();
+        let mut urls: Vec<_> = self.handle(id)?.shared().trackers.read().iter().map(ToString::to_string).collect();
         urls.sort_unstable();
         Ok(urls)
+    }
+
+    pub fn is_private(&self, id: usize) -> bool {
+        self.handle(id)
+            .ok()
+            .and_then(|h| h.with_metadata(|m| m.info.info().private).ok())
+            .unwrap_or(false)
+    }
+
+    pub fn dht_enabled(&self) -> bool {
+        self.session.has_dht()
+    }
+
+    pub fn reannounce(&self, id: usize) -> anyhow::Result<()> {
+        let h = self.handle(id)?;
+        self.session.reannounce(&h)
+    }
+
+    pub async fn add_trackers(&self, id: usize, urls: &[String]) -> anyhow::Result<usize> {
+        let h = self.handle(id)?;
+        self.session.add_tracker_strings(&h, urls).await
+    }
+
+    pub fn terminal_ids(&self) -> Vec<(usize, String, bool)> {
+        self.session.with_torrents(|it| {
+            let mut out = Vec::new();
+            for (id, h) in it {
+                let st = h.stats();
+                let fin = is_all_included_finished(h, &st);
+                if fin || matches!(st.state, TorrentStatsState::Error) {
+                    out.push((id, h.info_hash().as_string(), fin));
+                }
+            }
+            out
+        })
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        self.session.with_torrents(|it| {
+            it.filter(|(_, h)| {
+                let st = h.stats();
+                matches!(st.state, TorrentStatsState::Live) && !is_all_included_finished(h, &st)
+            })
+            .count()
+        })
+    }
+
+    pub(crate) fn seeding_snapshots(&self) -> Vec<(usize, String, bool, bool, u64, u64)> {
+        self.session.with_torrents(|it| {
+            it.map(|(id, h)| {
+                let st = h.stats();
+                let live = matches!(st.state, TorrentStatsState::Live);
+                let fin = is_all_included_finished(h, &st);
+                let hash = h.shared().info_hash.as_string();
+                let uploaded = self.total_uploaded(&hash, st.uploaded_bytes);
+                (id, hash, live, fin, uploaded, st.total_bytes)
+            })
+            .collect()
+        })
+    }
+
+    pub fn piece_map_string(&self, id: usize, buckets: usize) -> Option<String> {
+        if buckets == 0 {
+            return Some(String::new());
+        }
+        let (bf, n) = librqbit::api::Api::new(self.session.clone(), None).api_dump_haves(librqbit::api::TorrentIdOrHash::Id(id)).ok()?;
+        let n = n as usize;
+        if n == 0 {
+            return Some(String::new());
+        }
+        let b = buckets.min(n);
+        let mut out = String::with_capacity(b);
+        for i in 0..b {
+            let from = i * n / b;
+            let to = ((i + 1) * n / b).max(from + 1).min(n);
+            let mut got = 0usize;
+            for idx in from..to {
+                if bf.get(idx).is_some_and(|v| *v) {
+                    got += 1;
+                }
+            }
+            out.push(char::from(b'0' + (got * 9 / (to - from)) as u8));
+        }
+        Some(out)
+    }
+
+    pub fn has_active_download(&self) -> bool {
+        self.active_download_count() > 0
+    }
+
+    pub fn selected_file_paths_indexed(&self, id: usize) -> Vec<(usize, PathBuf)> {
+        let Ok(h) = self.handle(id) else { return Vec::new() };
+        let Some(meta) = h.metadata.load_full() else { return Vec::new() };
+        let only = h.only_files();
+        let base = h.output_folder().to_path_buf();
+        meta.info
+            .iter_file_details()
+            .enumerate()
+            .filter(|(idx, _)| only.as_ref().is_none_or(|o| o.contains(idx)))
+            .filter_map(|(idx, d)| {
+                let mut p = base.clone();
+                for c in d.filename.iter_components() {
+                    if !is_safe_torrent_segment(&c) {
+                        return None;
+                    }
+                    p.push(&*c);
+                }
+                Some((idx, p))
+            })
+            .collect()
+    }
+
+    pub fn selected_file_paths(&self, id: usize) -> Vec<PathBuf> {
+        self.selected_file_paths_indexed(id).into_iter().map(|(_, p)| p).collect()
+    }
+
+    pub fn set_missing_error(&self, id: usize, msg: String) {
+        self.missing_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(id, msg);
+    }
+
+    pub fn selected_real_file_paths_indexed(&self, id: usize) -> Vec<(usize, PathBuf)> {
+        let Ok(h) = self.handle(id) else { return Vec::new() };
+        let Some(meta) = h.metadata.load_full() else { return Vec::new() };
+        let only = h.only_files();
+        let base = h.output_folder().to_path_buf();
+        meta.info
+            .iter_file_details()
+            .enumerate()
+            .filter(|(idx, d)| {
+                only.as_ref().is_none_or(|o| o.contains(idx))
+                    && d.len > 0
+                    && !meta.file_infos.get(*idx).is_some_and(|fi| fi.attrs.padding || fi.len == 0)
+            })
+            .filter_map(|(idx, d)| {
+                let mut p = base.clone();
+                for c in d.filename.iter_components() {
+                    if !is_safe_torrent_segment(&c) {
+                        return None;
+                    }
+                    p.push(&*c);
+                }
+                Some((idx, p))
+            })
+            .collect()
+    }
+
+    pub fn check_missing_files(&self) -> (Vec<(usize, String)>, Vec<usize>) {
+        if self.storage != StorageMode::Disk {
+            return (Vec::new(), Vec::new());
+        }
+        let live: Vec<(usize, String, PathBuf, bool, u64, Vec<u64>)> = self.session.with_torrents(|it| {
+            let mut out = Vec::new();
+            for (id, h) in it {
+                let st = h.stats();
+                if matches!(st.state, TorrentStatsState::Live) {
+                    out.push((
+                        id,
+                        h.shared().info_hash.as_string(),
+                        h.output_folder().to_path_buf(),
+                        is_all_included_finished(h, &st),
+                        st.progress_bytes,
+                        st.file_progress.clone(),
+                    ));
+                }
+            }
+            out
+        });
+        let mut seeding_to_remove = Vec::new();
+        let mut downloading_to_pause = Vec::new();
+        for (id, hash, out_dir, finished, progress_bytes, file_progress) in live {
+            let root_alive = out_dir.ancestors().last().is_some_and(Path::exists);
+            if !root_alive {
+                continue;
+            }
+            let paths = self.selected_real_file_paths_indexed(id);
+            if paths.is_empty() {
+                continue;
+            }
+            if finished {
+                if paths.iter().any(|(_, p)| !p.exists()) {
+                    seeding_to_remove.push((id, hash));
+                }
+            } else if progress_bytes > 0 {
+                let missing_written = if file_progress.is_empty() {
+                    paths.iter().all(|(_, p)| !p.exists())
+                } else {
+                    paths
+                        .iter()
+                        .any(|(idx, p)| file_progress.get(*idx).copied().unwrap_or(0) > 0 && !p.exists())
+                };
+                if missing_written {
+                    downloading_to_pause.push(id);
+                }
+            }
+        }
+        (seeding_to_remove, downloading_to_pause)
     }
 
     pub fn list(&self) -> Vec<TorrentView> {
@@ -1110,38 +1673,48 @@ impl Engine {
             TorrentStatsState::Error => "error",
         };
 
+        let info_hash_str = shared.info_hash.as_string();
         let files = with_files.then(|| {
             file_list
                 .iter()
-                .map(|(idx, name, path, len)| FileView {
-                    idx: *idx,
-                    name: name.clone(),
-                    path: path.clone(),
-                    len: *len,
-                    progress: stats.file_progress.get(*idx).copied().unwrap_or(0),
-                    included: included(*idx),
-                    kind: media::kind_of(name),
+                .map(|(idx, name, path, len)| {
+                    let inc = included(*idx);
+                    FileView {
+                        idx: *idx,
+                        name: name.clone(),
+                        path: path.clone(),
+                        len: *len,
+                        progress: stats.file_progress.get(*idx).copied().unwrap_or(0),
+                        included: inc,
+                        kind: media::kind_of(name),
+                        priority: self.file_priority(&info_hash_str, *idx, inc),
+                    }
                 })
                 .collect()
         });
 
+        let all_finished = is_all_included_finished(&h, &stats);
         let (added_at, finished_at) = self.times.lock().unwrap().get_mut(&id).map(|(added, finished)| {
-            if stats.finished { finished.get_or_insert_with(crate::history::now_unix); }
+            if all_finished { finished.get_or_insert_with(crate::history::now_unix); }
             else { *finished = None; }
             (Some(*added), *finished)
         }).unwrap_or_default();
         Some(TorrentView {
             id,
-            info_hash: shared.info_hash.as_string(),
+            info_hash: info_hash_str.clone(),
             name: torrent_name,
             state,
-            error: stats.error.clone().or_else(|| self.window_errors.lock().unwrap().get(&id).cloned()),
+            error: stats
+                .error
+                .clone()
+                .or_else(|| self.window_errors.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned())
+                .or_else(|| self.missing_errors.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()),
             progress_bytes: stats.progress_bytes,
             total_bytes: stats.total_bytes,
             torrent_bytes,
-            finished: stats.finished,
+            finished: all_finished,
             added_at, finished_at,
-            uploaded: stats.uploaded_bytes,
+            uploaded: self.total_uploaded(&info_hash_str, stats.uploaded_bytes),
             down,
             up,
             eta,
@@ -1317,7 +1890,7 @@ impl Engine {
     pub async fn remove(self: &Arc<Self>, id: usize, delete_files: bool) -> anyhow::Result<serde_json::Value> {
         let view = self.view(id, true).context("torrent bulunamadı")?;
         let paths: Vec<PathBuf> = if delete_files {
-            (0..view.file_count).filter_map(|f| self.file_path(id, f)).filter(|p| p.exists()).collect()
+            self.selected_file_paths(id).into_iter().filter(|p| p.exists()).collect()
         } else {
             Vec::new()
         };
@@ -1325,13 +1898,23 @@ impl Engine {
         let download_dir = self.settings().download_dir;
         let before = fs4::available_space(&download_dir).unwrap_or(0);
 
-        // Bizim açık tuttuğumuz akışlar (önden okuma) silmeden önce kapanır.
         self.buffering.stop_torrent(id);
         self.held.lock().unwrap().remove(&id);
+        self.resolved.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| *v != id);
+        if self.file_priorities.lock().unwrap_or_else(|e| e.into_inner()).remove(&view.info_hash).is_some() {
+            self.save_priorities();
+        }
+        if self.sequential_torrents.lock().unwrap_or_else(|e| e.into_inner()).remove(&view.info_hash) {
+            self.save_sequential();
+        }
+        self.forget_uploaded(&view.info_hash);
+        self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.settle_locks.lock().unwrap().remove(&id);
         self.adopted.lock().unwrap().remove(&id);
         self.set_user_paused(&view.info_hash, false);
         self.window_errors.lock().unwrap().remove(&id);
+        self.missing_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.adopt_started.lock().unwrap().remove(&id);
         self.atmos_cache.cancel_hash(&view.info_hash);
         self.hls.invalidate(id);
@@ -1340,17 +1923,33 @@ impl Engine {
             .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
             .await?;
         self.times.lock().unwrap().remove(&id);
+        self.forget_source(&view.info_hash);
 
-        let mut leftover = Vec::new();
-        for p in &paths {
-            if p.exists() && std::fs::remove_file(p).is_err() && p.exists() {
-                leftover.push(p.clone());
+        let info_hash_clean = view.info_hash.clone();
+        let root_bg = root.clone();
+        let download_dir_bg = download_dir.clone();
+        let leftover = tokio::task::spawn_blocking(move || {
+            let mut leftover = Vec::new();
+            for p in &paths {
+                if p.exists() && std::fs::remove_file(p).is_err() && p.exists() {
+                    leftover.push(p.clone());
+                }
             }
-        }
-        // Çok dosyalı torrent'in boş kalan klasörü (indirme klasörünün kendisi değil).
-        if delete_files && root != download_dir && root.starts_with(&download_dir) {
-            let _ = remove_empty_dirs(&root);
-        }
+            let unwanted_root = root_bg.join(".hd-unwanted");
+            let unwanted_dir = unwanted_root.join(&info_hash_clean);
+            if unwanted_dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&unwanted_dir);
+            }
+            if unwanted_root.is_dir() && std::fs::read_dir(&unwanted_root).is_ok_and(|mut it| it.next().is_none()) {
+                let _ = std::fs::remove_dir(&unwanted_root);
+            }
+            if delete_files && root_bg != download_dir_bg && root_bg.starts_with(&download_dir_bg) {
+                let _ = remove_empty_dirs(&root_bg);
+            }
+            leftover
+        })
+        .await
+        .unwrap_or_default();
         if !leftover.is_empty() {
             let left = leftover.clone();
             tokio::spawn(async move {
@@ -1460,9 +2059,24 @@ impl Engine {
     /// Kullanıcı duraklatması: kalıcı olarak hatırlanır (yeniden açılışta duraklatılmış kalır).
     pub async fn pause_torrent(&self, id: usize) -> anyhow::Result<()> {
         let h = self.handle(id)?;
+        let was_live = matches!(h.stats().state, TorrentStatsState::Live);
+        let cur = h.stats().uploaded_bytes;
+        self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.set_user_paused(&h.info_hash().as_string(), true);
-        if h.is_paused() { return Ok(()); }
-        self.session.pause(&h).await
+        if !h.is_paused() {
+            self.session.pause(&h).await?;
+        }
+        if was_live && cur > 0 {
+            let hash = h.shared().info_hash.as_string();
+            {
+                let mut base = self.uploaded_base.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = base.entry(hash).or_insert(0);
+                *entry = entry.saturating_add(cur);
+            }
+            self.save_uploaded();
+        }
+        Ok(())
     }
 
     /// Kullanıcı başlatması. Pencere hazırlanırken (tutulan torrent) başlatılamaz.
@@ -1471,8 +2085,29 @@ impl Engine {
         if let Some(msg) = self.window_blocked(id) {
             anyhow::bail!(msg);
         }
+        if self.storage == StorageMode::Disk
+            && self.missing_errors.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+        {
+            let fp = h.stats().file_progress;
+            let paths = self.selected_real_file_paths_indexed(id);
+            let still_missing = if fp.is_empty() {
+                !paths.is_empty() && paths.iter().all(|(_, p)| !p.exists())
+            } else {
+                paths
+                    .iter()
+                    .any(|(idx, p)| fp.get(*idx).copied().unwrap_or(0) > 0 && !p.exists())
+            };
+            if still_missing {
+                anyhow::bail!("Download files are still missing on disk. Restore them or remove and re-add the torrent.");
+            }
+        }
         self.set_user_paused(&h.info_hash().as_string(), false);
-        self.session.unpause(&h).await
+        self.missing_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.session.unpause(&h).await?;
+        self.last_priority_hash.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.last_sequential_window.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let _ = self.apply_priorities(id).await;
+        Ok(())
     }
 
     /// Oynatma konumu bildirimi: geçmişi günceller ve tamponlama playhead'ini taşır.
@@ -1579,6 +2214,9 @@ impl Engine {
         let d = meta.info.iter_file_details().nth(file)?;
         let mut p = h.output_folder().to_path_buf();
         for c in d.filename.iter_components() {
+            if !is_safe_torrent_segment(&c) {
+                return None;
+            }
             p.push(&*c);
         }
         Some(p)
@@ -1590,6 +2228,142 @@ impl Engine {
         let d = meta.info.iter_file_details().nth(file)?;
         let s = d.filename.to_string();
         Some(s.rsplit(['/', '\\']).next().unwrap_or(&s).to_string())
+    }
+}
+
+fn is_safe_torrent_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.ends_with(['.', ' '])
+        || seg.chars().any(|c| c.is_control() || matches!(c, ':' | '/' | '\\'))
+    {
+        return false;
+    }
+    let first = seg.split('.').next().unwrap_or(seg).trim_end().to_ascii_uppercase();
+    !(matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (first.len() == 4
+            && (first.starts_with("COM") || first.starts_with("LPT"))
+            && first.as_bytes()[3].is_ascii_digit()))
+}
+
+fn is_all_included_finished(h: &ManagedTorrent, st: &librqbit::TorrentStats) -> bool {
+    if !st.finished {
+        return false;
+    }
+    let only = h.only_files();
+    let Some(meta) = h.metadata.load_full() else {
+        return true;
+    };
+    meta.file_infos.iter().enumerate().all(|(idx, fi)| {
+        let included = only.as_ref().is_none_or(|o| o.contains(&idx));
+        !included || st.file_progress.get(idx).copied().unwrap_or(0) >= fi.len
+    })
+}
+
+fn should_slide_sequential_window(range_start: usize, win_end: usize, window_pieces: usize, have: &[bool]) -> bool {
+    if window_pieces == 0 || range_start >= win_end {
+        return true;
+    }
+    let remaining = (range_start..win_end.min(have.len()))
+        .filter(|&p| !have[p])
+        .count();
+    remaining <= window_pieces / 2
+}
+
+fn compute_sequential_mask_with_window(
+    total_pieces: usize,
+    piece_len: u64,
+    files: &[(u64, u64)],
+    have: &[bool],
+) -> (Vec<bool>, Option<(usize, usize, usize)>) {
+    let mut selected = vec![false; total_pieces];
+    if total_pieces == 0 || piece_len == 0 {
+        return (selected, None);
+    }
+    for (p, slot) in selected.iter_mut().enumerate() {
+        if have.get(p).copied().unwrap_or(false) {
+            *slot = true;
+        }
+    }
+    let window_pieces = ((16 * 1024 * 1024) / piece_len).clamp(8, 32) as usize;
+    let mut active_win = None;
+    for &(offset, len) in files {
+        if len == 0 {
+            continue;
+        }
+        let first = (offset / piece_len) as usize;
+        let last = ((offset + len).div_ceil(piece_len).max(first as u64 + 1) as usize).min(total_pieces);
+        let range_start = first.min(total_pieces);
+        if range_start >= last {
+            continue;
+        }
+        let has_missing = (range_start..last).any(|p| !have.get(p).copied().unwrap_or(false));
+        if !has_missing {
+            continue;
+        }
+        for p in range_start..range_start.saturating_add(2).min(last) {
+            selected[p] = true;
+        }
+        for p in last.saturating_sub(2).max(range_start)..last {
+            selected[p] = true;
+        }
+        let mut added = 0usize;
+        let mut win_end = range_start;
+        for p in range_start..last {
+            if !have.get(p).copied().unwrap_or(false) && !selected[p] {
+                selected[p] = true;
+                added += 1;
+                win_end = p + 1;
+                if added >= window_pieces {
+                    break;
+                }
+            }
+        }
+        if added > 0 {
+            active_win = Some((range_start, win_end, added));
+        }
+        break;
+    }
+    (selected, active_win)
+}
+
+#[cfg(test)]
+mod sequential_tests {
+    use super::{compute_sequential_mask_with_window, should_slide_sequential_window};
+
+    #[test]
+    fn sequential_mask_selects_first_last_and_advances_across_files() {
+        let mb = 1024 * 1024u64;
+        let files = [(0, 20 * mb), (20 * mb, 20 * mb)];
+        let have = vec![false; 40];
+        let (mask, _) = compute_sequential_mask_with_window(40, mb, &files, &have);
+        assert!(mask[0] && mask[1]);
+        assert!(mask[18] && mask[19]);
+        assert!(mask[2..18].iter().all(|&b| b));
+        assert!(mask[20..40].iter().all(|&b| !b));
+
+        let mut have2 = vec![false; 40];
+        for slot in &mut have2[0..20] {
+            *slot = true;
+        }
+        let (mask2, _) = compute_sequential_mask_with_window(40, mb, &files, &have2);
+        assert!(mask2[0..20].iter().all(|&b| b));
+        assert!(mask2[20] && mask2[21]);
+        assert!(mask2[38] && mask2[39]);
+        assert!(mask2[22..38].iter().all(|&b| b));
+    }
+
+    #[test]
+    fn sequential_window_hysteresis_waits_until_half_done() {
+        let mut have = vec![false; 32];
+        assert!(!should_slide_sequential_window(2, 18, 16, &have));
+        for slot in &mut have[2..9] {
+            *slot = true;
+        }
+        assert!(!should_slide_sequential_window(2, 18, 16, &have));
+        have[9] = true;
+        assert!(should_slide_sequential_window(2, 18, 16, &have));
     }
 }
 

@@ -61,6 +61,12 @@ pub struct Saved {
     /// The server's `ETag` or `Last-Modified`: a file that changed on the server meanwhile is fetched from the start.
     #[serde(default)]
     pub validator: Option<String>,
+    /// The folder holding `<name>.hdpart` (needed when `.hdpart.json` lives in HyperDownload's private state folder).
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// The original pre-redirect URL, so an expired signed CDN link can re-probe it after restart.
+    #[serde(default)]
+    pub original_url: Option<String>,
 }
 
 impl Saved {

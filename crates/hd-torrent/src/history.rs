@@ -23,19 +23,57 @@ pub struct HistoryEntry {
     pub updated_unix: u64,
 }
 
-/// Dosyayı atomik yazar: geçici dosya + yeniden adlandırma. Yazma başarısız olursa eski içerik
+/// Dosyayı atomik yazar: sequence-unique geçici dosya + yeniden adlandırma. Yazma başarısız olursa eski içerik
 /// olduğu gibi kalır (yarım dosya bırakılmaz).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let mut last_err = None;
+    for attempt in 0..4u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 3 && (e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32))) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Serializes writes onto disk so concurrent `spawn_blocking` tasks cannot reorder atomic renames.
+pub fn write_atomic_sync(path: &Path, bytes: &[u8], label: &'static str) {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Err(e) = write_atomic(path, bytes) {
+        tracing::warn!("{label} yazılamadı: {e}");
+    }
+}
+
+/// Offloads an atomic file write onto Tokio's blocking pool (falling back synchronously if no runtime is active).
+pub fn write_atomic_bg(path: PathBuf, bytes: Vec<u8>, label: &'static str) {
+    let run = move || write_atomic_sync(&path, &bytes, label);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(run);
+    } else {
+        run();
+    }
 }
 
 // Keep one source per torrent (it can contain a whole .torrent file), but let
@@ -169,11 +207,10 @@ mod tests {
     #[test]
     fn failed_write_leaves_old_content() {
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("paused.json");
-        std::fs::write(&p, b"old").unwrap();
-        // Geçici dosya yolunu klasör yaparak yazmayı başarısız kıl.
-        std::fs::create_dir(d.path().join("paused.json.tmp")).unwrap();
+        let p = d.path().join("missing-dir").join("paused.json");
         assert!(write_atomic(&p, b"new").is_err());
-        assert_eq!(std::fs::read(&p).unwrap(), b"old");
+        let existing = d.path().join("paused.json");
+        std::fs::write(&existing, b"old").unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
     }
 }

@@ -115,6 +115,10 @@ struct State {
     pending: HashMap<u64, Overrides>,
     /// Since when each torrent has been seeding in this run.
     since: HashMap<String, Instant>,
+    /// Cumulative uploaded bytes at the moment the user resumed seeding for a fresh ratio turn.
+    ratio_baseline: HashMap<String, u64>,
+    /// Monotonic counter incremented whenever a torrent is resumed so an in-flight `tick()` pause won't re-stop it.
+    resume_epoch: HashMap<String, u64>,
 }
 
 pub struct Seeding {
@@ -132,20 +136,31 @@ impl Seeding {
 
     /// Looks at the limits every couple of seconds for as long as the program runs.
     pub fn spawn(self: &Arc<Self>) {
-        let this = self.clone();
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(TICK).await;
+                let Some(this) = weak.upgrade() else { break };
                 this.tick().await;
             }
         });
     }
 
+    fn save_bytes(&self, st: &State) -> Option<Vec<u8>> {
+        serde_json::to_vec_pretty(&st.saved).ok()
+    }
+
+    fn write_bytes(file: PathBuf, bytes: Vec<u8>) {
+        crate::history::write_atomic_sync(&file, &bytes, "seeding.json");
+    }
+
     fn save(&self, st: &State) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&st.saved) {
-            let tmp = self.file.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.file);
+        if let Some(bytes) = self.save_bytes(st) {
+            let file = self.file.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || Self::write_bytes(file, bytes));
+            } else {
+                Self::write_bytes(file, bytes);
             }
         }
     }
@@ -167,10 +182,20 @@ impl Seeding {
         self.save(&st);
     }
 
+    /// Clears the global `seed-time` limit (sets it back to unlimited / `None`).
+    pub fn clear_default_time(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.saved.defaults.time_minutes.take().is_some() {
+            self.save(&st);
+        }
+    }
+
     // A global time limit can be cleared. Per-torrent overrides remain intact.
     pub fn replace_defaults(&self, limits: Limits) {
-        let mut st = self.state.lock().unwrap();
-        if st.saved.defaults == limits { return; }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.saved.defaults == limits {
+            return;
+        }
         st.saved.defaults = limits;
         self.save(&st);
     }
@@ -195,9 +220,10 @@ impl Seeding {
 
     /// A torrent that was removed takes its limits with it.
     pub fn forget(&self, hash: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let changed = st.saved.per.remove(hash).is_some() | st.saved.stopped.remove(hash);
         st.since.remove(hash);
+        st.ratio_baseline.remove(hash);
         if changed {
             self.save(&st);
         }
@@ -205,10 +231,26 @@ impl Seeding {
 
     /// The user starts a torrent whose seeding had ended: it gets a fresh turn.
     pub fn resume(&self, hash: &str) {
-        let mut st = self.state.lock().unwrap();
-        st.since.remove(hash);
-        if st.saved.stopped.remove(hash) {
-            self.save(&st);
+        let base_uploaded = self.engine.total_uploaded_for(hash);
+        let bytes = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.since.remove(hash);
+            st.ratio_baseline.insert(hash.to_string(), base_uploaded);
+            let e = st.resume_epoch.entry(hash.to_string()).or_insert(0);
+            *e = e.wrapping_add(1);
+            if st.saved.stopped.remove(hash) {
+                self.save_bytes(&st)
+            } else {
+                None
+            }
+        };
+        if let Some(b) = bytes {
+            let file = self.file.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || Self::write_bytes(file, b));
+            } else {
+                Self::write_bytes(file, b);
+            }
         }
     }
 
@@ -219,55 +261,91 @@ impl Seeding {
 
     /// One look at every torrent: seeding starts its clock, a reached limit pauses the torrent.
     pub async fn tick(&self) {
-        let views = self.engine.list();
-        let mut stop: Vec<(usize, String)> = Vec::new();
+        let views = self.engine.seeding_snapshots();
+        let mut stop: Vec<(usize, String, u64)> = Vec::new();
+        let mut dirty_bytes: Option<Vec<u8>> = None;
         {
-            let mut st = self.state.lock().unwrap();
-            // options of additions that have become torrents
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dirty = false;
+            let waiting = if st.pending.is_empty() {
+                Vec::new()
+            } else {
+                self.engine.pending().into_iter().map(|p| p.key).collect()
+            };
             let keys: Vec<u64> = st.pending.keys().copied().collect();
-            let waiting: Vec<u64> = self.engine.pending().iter().map(|p| p.key).collect();
             for key in keys {
                 if let Some(id) = self.engine.resolved(key) {
-                    if let Some(v) = views.iter().find(|v| v.id == id) {
+                    if let Some(v) = views.iter().find(|v| v.0 == id) {
                         if let Some(o) = st.pending.remove(&key) {
-                            let merged = st.saved.per.get(&v.info_hash).copied().unwrap_or_default().merged(o);
-                            st.saved.per.insert(v.info_hash.clone(), merged);
-                            self.save(&st);
+                            let merged = st.saved.per.get(&v.1).copied().unwrap_or_default().merged(o);
+                            st.saved.per.insert(v.1.clone(), merged);
+                            dirty = true;
                         }
                     }
                 } else if !waiting.contains(&key) {
                     st.pending.remove(&key);
                 }
             }
-            for v in &views {
-                let hash = &v.info_hash;
-                if v.state == "live" && v.finished {
+            let live_hashes: HashSet<&str> = views.iter().map(|v| v.1.as_str()).collect();
+            st.since.retain(|h, _| live_hashes.contains(h.as_str()));
+            st.ratio_baseline.retain(|h, _| live_hashes.contains(h.as_str()));
+            st.resume_epoch.retain(|h, _| live_hashes.contains(h.as_str()));
+            let per_before = st.saved.per.len();
+            let stopped_before = st.saved.stopped.len();
+            st.saved.per.retain(|h, _| live_hashes.contains(h.as_str()));
+            st.saved.stopped.retain(|h| live_hashes.contains(h.as_str()));
+            if st.saved.per.len() != per_before || st.saved.stopped.len() != stopped_before {
+                dirty = true;
+            }
+            for &(id, ref hash, live, finished, uploaded, total_bytes) in &views {
+                if live && finished {
                     let limits = st.saved.per.get(hash).copied().unwrap_or_default().over(st.saved.defaults);
+                    let ep = st.resume_epoch.get(hash).copied().unwrap_or(0);
                     if st.saved.stopped.contains(hash) {
-                        // it came back running (the program started again, or something started it): its seeding had ended
-                        stop.push((v.id, hash.clone()));
+                        stop.push((id, hash.clone(), ep));
                         continue;
                     }
                     let since = *st.since.entry(hash.clone()).or_insert_with(Instant::now);
-                    if reached(&limits, v.uploaded, v.total_bytes, since.elapsed()).is_some() {
-                        stop.push((v.id, hash.clone()));
+                    let baseline = st.ratio_baseline.get(hash).copied().unwrap_or(0);
+                    let turn_uploaded = uploaded.saturating_sub(baseline);
+                    if reached(&limits, turn_uploaded, total_bytes, since.elapsed()).is_some() {
+                        stop.push((id, hash.clone(), ep));
                     }
                 } else {
                     st.since.remove(hash);
-                    if !v.finished && st.saved.stopped.remove(hash) {
-                        // downloading again (more files chosen): a new turn when it is finished
-                        self.save(&st);
+                    st.ratio_baseline.remove(hash);
+                    if !finished && st.saved.stopped.remove(hash) {
+                        dirty = true;
                     }
                 }
             }
+            if dirty {
+                dirty_bytes = self.save_bytes(&st);
+            }
         }
-        for (id, hash) in stop {
-            // (the engine remembers a pause, so the torrent is not running again for a moment after a restart)
-            let _ = self.engine.pause_torrent(id).await;
-            let mut st = self.state.lock().unwrap();
-            st.since.remove(&hash);
-            if st.saved.stopped.insert(hash) {
-                self.save(&st);
+        if let Some(bytes) = dirty_bytes {
+            let file = self.file.clone();
+            let _ = tokio::task::spawn_blocking(move || Self::write_bytes(file, bytes)).await;
+        }
+        for (id, hash, ep) in stop {
+            if self.engine.pause_torrent(id).await.is_err() {
+                continue;
+            }
+            let bytes = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.resume_epoch.get(&hash).copied().unwrap_or(0) != ep {
+                    continue;
+                }
+                st.since.remove(&hash);
+                if st.saved.stopped.insert(hash) {
+                    self.save_bytes(&st)
+                } else {
+                    None
+                }
+            };
+            if let Some(b) = bytes {
+                let file = self.file.clone();
+                let _ = tokio::task::spawn_blocking(move || Self::write_bytes(file, b)).await;
             }
         }
     }

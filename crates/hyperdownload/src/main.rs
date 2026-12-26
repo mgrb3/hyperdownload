@@ -105,6 +105,51 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+#[cfg(windows)]
+struct ServeLock(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl ServeLock {
+    fn acquire(data: &std::path::Path) -> Option<Self> {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+            fn GetLastError() -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name: Vec<u16> = format!("Local\\HyperDownload.Serve.{:016x}\0", hub::stable_path_hash(data)).encode_utf16().collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            Some(ServeLock(h))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ServeLock {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReleaseMutex(handle: *mut c_void) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
 fn serve(args: &[String]) {
     let places = host::places();
     let data = arg_value(args, "--data").map(PathBuf::from).unwrap_or(places.data);
@@ -114,6 +159,13 @@ fn serve(args: &[String]) {
         eprintln!("{}: {e}", data.display());
         std::process::exit(1);
     }
+    #[cfg(windows)]
+    let Some(_serve_lock) = ServeLock::acquire(&data) else {
+        eprintln!("another hyperdownload instance is already using {}", data.display());
+        return;
+    };
+    // Keep `.hdpart.json` resume metadata in private app data instead of cluttering Downloads.
+    hd_engine::set_state_dir(data.join("state"));
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     rt.block_on(async move {
         let engine = match Engine::start(
@@ -131,20 +183,29 @@ fn serve(args: &[String]) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a local port");
         let port = listener.local_addr().expect("its port").port();
         let _ = engine.port.set(port);
-        let hub = Arc::new(Hub::new(secret(), data.clone(), downloads, engine.clone()));
+        let hub = Arc::new(Hub::new(secret(), secret(), data.clone(), downloads, engine.clone()));
         write_rpc_file(&data, port, &hub.token);
         // finished torrents keep seeding until their ratio or time limit
         hub.seeding.spawn();
         hub.spawn_queue();
-        #[cfg(windows)]
-        notify::spawn(hub.clone());
 
-        // the list on the disk follows the downloads while they run
+        // RustyFiles owns toast notifications (`--hd-toast`), avoiding duplicate Windows toasts.
         let saver = hub.clone();
         tokio::spawn(async move {
+            let mut tick: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                saver.save();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tick = tick.wrapping_add(1);
+                saver.poll_completions().await;
+                if tick % 4 == 0 {
+                    saver.prune_missing_seeding().await;
+                }
+                saver.prune_finished();
+                saver.tick_turtle_schedule().await;
+                if tick % 5 == 0 || saver.is_dirty() {
+                    let s = saver.clone();
+                    let _ = tokio::task::spawn_blocking(move || s.save_if_needed()).await;
+                }
             }
         });
 
@@ -170,34 +231,103 @@ fn secret() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// `<data>\rpc.json`: where rustyfiles finds the program (in the user's own local app data, which other users cannot read).
-fn write_rpc_file(data: &std::path::Path, port: u16, token: &str) {
-    let v = serde_json::json!({ "port": port, "token": token, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
-    let tmp = data.join("rpc.json.tmp");
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, data.join("rpc.json"));
+#[cfg(windows)]
+fn current_process_creation_time() -> Option<u64> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(proc: *mut c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    unsafe {
+        let mut creation = FileTime::default();
+        let mut exit_t = FileTime::default();
+        let mut kernel_t = FileTime::default();
+        let mut user_t = FileTime::default();
+        if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit_t, &mut kernel_t, &mut user_t) == 0 {
+            return None;
+        }
+        Some((u64::from(creation.high) << 32) | u64::from(creation.low))
     }
 }
 
-/// Ends the program cleanly: the lists written, the torrents paused, `rpc.json` removed.
+/// `<data>\rpc.json`: where rustyfiles finds the program (in the user's own local app data, which other users cannot read).
+fn write_rpc_file(data: &std::path::Path, port: u16, token: &str) {
+    #[cfg(windows)]
+    let v = serde_json::json!({
+        "port": port,
+        "token": token,
+        "pid": std::process::id(),
+        "started": current_process_creation_time(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    #[cfg(not(windows))]
+    let v = serde_json::json!({ "port": port, "token": token, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+    let tmp = data.join(format!("rpc.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).is_ok() {
+        if std::fs::rename(&tmp, data.join("rpc.json")).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Ends the program cleanly: pauses HTTP workers, waits up to 2 s off-thread for `.hdpart.json` flush,
+/// saves `jobs.json`, pauses torrents, removes `rpc.json`.
 pub async fn shutdown(hub: &Hub) {
     let _guard = hub.admission.lock().await;
-    hub.save();
-    for job in hub.http_jobs() {
+    let jobs = hub.http_jobs();
+    for job in &jobs {
         job.download.pause();
     }
+    let downloads: Vec<Download> = jobs.into_iter().map(|j| j.download).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for d in downloads {
+            d.wait_stopped(Duration::from_secs(2));
+        }
+    })
+    .await;
+    hub.save();
     hub.torrent.shutdown().await;
-    #[cfg(windows)]
-    tray::remove();
     let _ = std::fs::remove_file(hub.data.join("rpc.json"));
     std::process::exit(0);
 }
 
+fn stream_target(path: &str) -> Option<(usize, usize)> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        ["api", "torrents", id, "stream", file] => Some((id.parse().ok()?, file.parse().ok()?)),
+        ["hls", id, file, ..] => Some((id.parse().ok()?, file.parse().ok()?)),
+        _ => None,
+    }
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    query?.split('&').find_map(|kv| kv.strip_prefix("token="))
+}
+
 async fn guard(State((hub, port)): State<(Arc<Hub>, u16)>, req: HttpRequest, next: Next) -> Response {
     if let Err(status) = check_request(&req, port, &hub.token) {
-        let media = status == StatusCode::UNAUTHORIZED && matches!(req.method().as_str(), "GET" | "HEAD")
+        let is_read = matches!(req.method().as_str(), "GET" | "HEAD");
+        let player_ok = status == StatusCode::UNAUTHORIZED
+            && is_read
             && hub.links.token(&hub, req.uri().path()).is_some_and(|key| token_given(req.headers(), req.uri().query(), &key));
-        if !media { return status.into_response(); }
+        let scoped_ok = status == StatusCode::UNAUTHORIZED
+            && is_read
+            && stream_target(req.uri().path()).is_some_and(|(id, file)| {
+                let cand = req.headers().get("x-hd-token").and_then(|v| v.to_str().ok()).or_else(|| query_token(req.uri().query()));
+                cand.is_some_and(|c| hd_engine::check::verify_scoped_stream_token(&hub.stream_token, id, file, c))
+            });
+        if !player_ok && !scoped_ok {
+            return status.into_response();
+        }
     }
     next.run(req).await
 }

@@ -183,7 +183,7 @@ pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
-    pub trackers: HashSet<url::Url>,
+    pub trackers: parking_lot::RwLock<HashSet<url::Url>>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -738,7 +738,11 @@ fn spawn_fatal_errors_receiver(
     );
 }
 
-fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
+pub(crate) fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
+    let token = CancellationToken::new();
+    if let Some(prev) = live.peer_rx_cancel.lock().replace(token.clone()) {
+        prev.cancel();
+    }
     live.spawn(
         debug_span!(parent: live.torrent().span.clone(), "external_peer_adder"),
         format!("[{}]external_peer_adder", live.shared.id),
@@ -752,25 +756,34 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
                 };
 
                 loop {
-                    match timeout(Duration::from_secs(5), peer_rx.next()).await {
-                        Ok(Some(peer)) => {
-                            trace!(?peer, "received peer");
-                            let live = match live.upgrade() {
-                                Some(live) => live,
-                                None => return Ok(()),
-                            };
-                            live.add_peer_if_not_seen(peer)?;
-                        }
-                        Ok(None) => {
-                            debug!("peer_rx closed, closing peer adder");
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            debug!("peer_rx cancelled for reannounce, closing peer adder");
                             return Ok(());
                         }
-                        // If timeout, check if the torrent is live.
-                        Err(_) if live.strong_count() == 0 => {
-                            debug!("timed out waiting for peers, torrent isn't live, closing peer adder");
-                            return Ok(());
+                        res = timeout(Duration::from_secs(5), peer_rx.next()) => {
+                            match res {
+                                Ok(Some(peer)) => {
+                                    trace!(?peer, "received peer");
+                                    let live = match live.upgrade() {
+                                        Some(live) => live,
+                                        None => return Ok(()),
+                                    };
+                                    live.add_peer_if_not_seen(peer)?;
+                                }
+                                Ok(None) => {
+                                    debug!("peer_rx closed, closing peer adder");
+                                    return Ok(());
+                                }
+                                // If timeout, check if the torrent is live.
+                                Err(_) if live.strong_count() == 0 => {
+                                    debug!("timed out waiting for peers, torrent isn't live, closing peer adder");
+                                    return Ok(());
+                                }
+                                Err(_) => continue,
+                            }
                         }
-                        Err(_) => continue,
                     }
                 }
             }

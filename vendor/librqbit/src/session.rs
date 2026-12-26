@@ -1370,7 +1370,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
-                trackers: trackers.into_iter().collect(),
+                trackers: parking_lot::RwLock::new(trackers.into_iter().collect()),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1544,7 +1544,7 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            t.shared().trackers.read().iter().cloned().collect(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -1627,6 +1627,63 @@ impl Session {
         {
             warn!(storage=?p, error=?e, "error updating metadata")
         }
+    }
+
+    /// Triggers an immediate re-announce across all trackers (+ DHT/LSD for non-private torrents),
+    /// cancelling the previous tracker/peer-adder task so no duplicate loops accumulate.
+    pub fn reannounce(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        if let Some(live) = handle.live() {
+            if let Some(peer_rx) = self.make_peer_rx_managed_torrent(handle, true) {
+                crate::torrent_state::spawn_peer_adder(&live, peer_rx);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_dht(&self) -> bool {
+        self.dht.is_some()
+    }
+
+    /// Parses and adds valid `http`/`https`/`udp` tracker URL strings to a non-private torrent, persists, and re-announces.
+    pub async fn add_tracker_strings(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        urls: &[String],
+    ) -> anyhow::Result<usize> {
+        let parsed: Vec<url::Url> = urls
+            .iter()
+            .filter_map(|s| url::Url::parse(s.trim()).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https" | "udp"))
+            .collect();
+        anyhow::ensure!(!parsed.is_empty(), "no valid tracker URLs (http, https, or udp)");
+        self.add_trackers(handle, parsed).await
+    }
+
+    /// Adds valid `http`/`https`/`udp` trackers to a non-private torrent, persists metadata, and re-announces if live.
+    pub async fn add_trackers(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        urls: Vec<url::Url>,
+    ) -> anyhow::Result<usize> {
+        let is_private = handle.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        if is_private {
+            anyhow::bail!("cannot add trackers to a private torrent");
+        }
+        let added = {
+            let mut set = handle.shared().trackers.write();
+            let mut count = 0usize;
+            for u in urls {
+                if matches!(u.scheme(), "http" | "https" | "udp") && set.insert(u) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        if added > 0 {
+            self.try_update_persistence_metadata(handle).await;
+            let _ = self.reannounce(handle);
+        }
+        Ok(added)
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {

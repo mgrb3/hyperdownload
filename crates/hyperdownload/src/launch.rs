@@ -93,28 +93,40 @@ fn open_sheet(data: &Path, list: &[Target]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Opens every target. Do not silently start a transfer if the sheet fails to open.
+/// Opens every target, routing `.torrent`/`magnet:` through RustyFiles when configured (embedded UI).
 pub fn run(args: &[String], has_console: bool) -> i32 {
     let list = targets(args);
     let p = host::places();
-    match open_sheet(&p.data, &list) {
-        Ok(true) => return 0,
-        Ok(false) => {}
-        Err(e) => {
-            crate::console::fail(has_console, &format!("Could not open the Add sheet. {e}"));
-            return 1;
-        }
-    }
-    let (port, token) = match host::connect(&p) {
-        Ok(r) => r,
-        Err(e) => {
-            crate::console::fail(has_console, &format!("hyperdownload did not start: {e}"));
-            return 1;
-        }
-    };
+    let mut conn: Option<(u16, String)> = None;
     let mut code = 0;
     for t in &list {
-        let added = request(t).and_then(|(method, params)| host::call(port, &token, method, params));
+        if p.rustyfiles.is_some() {
+            let arg_str = match t {
+                Target::Torrent(path) => path.to_string_lossy().into_owned(),
+                Target::Magnet(uri) => uri.clone(),
+            };
+            if host::open_in_rustyfiles_with_ref(&p, &arg_str, None) {
+                if has_console {
+                    println!("opened in rustyfiles: {arg_str}");
+                }
+                continue;
+            }
+        }
+        let (port, token) = match &conn {
+            Some(c) => (c.0, c.1.as_str()),
+            None => match host::connect(&p) {
+                Ok(r) => {
+                    conn = Some(r);
+                    let c = conn.as_ref().unwrap();
+                    (c.0, c.1.as_str())
+                }
+                Err(e) => {
+                    crate::console::fail(has_console, &format!("hyperdownload did not start: {e}"));
+                    return 1;
+                }
+            },
+        };
+        let added = request(t).and_then(|(method, params)| host::call(port, token, method, params));
         match added {
             Ok(gid) => {
                 if let Some(g) = gid.as_str() {

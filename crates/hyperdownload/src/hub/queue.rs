@@ -157,7 +157,21 @@ impl Hub {
         }
     }
 
+    pub fn is_forced(&self, gid: u64) -> bool {
+        self.queue.lock().unwrap().forced.contains(&self.canonical(gid))
+    }
+
+    pub fn queue_position(&self, gid: u64) -> Option<usize> {
+        let canon = self.canonical(gid);
+        self.queue.lock().unwrap().waiting.iter().position(|&id| id == canon)
+    }
+
     pub fn enqueue(&self, gid: u64, force: bool) {
+        if let Named::Http(g) = named(gid)
+            && self.http(g).is_some_and(|d| d.awaiting_dir())
+        {
+            return;
+        }
         let mut q = self.queue.lock().unwrap();
         if let Named::Torrent(id) = named(gid) && let Ok(h) = self.torrent.handle(id) {
             q.hashes.insert(gid, h.info_hash().as_string());
@@ -292,18 +306,17 @@ impl Hub {
             match named(gid) {
                 Named::Http(g) => {
                     let Some(d) = self.http(g) else { continue };
+                    if d.awaiting_dir() {
+                        continue;
+                    }
                     http += demand(d.limit());
                     let (down, up_to) = split(traffic.down, http, torrents);
                     self.bandwidth.set(down);
                     self.torrent.set_rates(up_to, traffic.up);
                     d.resume();
-                    #[cfg(windows)]
-                    self.notices.resumed(gid);
                 }
                 Named::Torrent(id) => {
                     if self.torrent.start_torrent(id).await.is_err() { continue; }
-                    #[cfg(windows)]
-                    self.notices.resumed(gid);
                     torrents += demand(self.limit(gid));
                 }
                 Named::Adding(_) => continue,

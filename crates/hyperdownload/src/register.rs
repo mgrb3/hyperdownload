@@ -131,14 +131,59 @@ fn set_startup(layout: &Layout, exe: &Path, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether some program handles `magnet:` links already (for this account, or for the machine).
+/// Extracts the executable path from a Windows shell command string like `"C:\path\app.exe" "%1"` or `C:\path\app.exe %1`.
+fn command_exe_path(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"').map(|(exe, _)| exe)
+    } else {
+        trimmed.split_whitespace().next()
+    }
+}
+
+/// Returns `true` when an existing `magnet:` shell command already belongs to HyperDownload (any version path)
+/// or points to a missing executable on disk, so `--register` repairs it.
+fn magnet_command_is_ours_or_missing(cmd: &str) -> bool {
+    let Some(exe) = command_exe_path(cmd) else {
+        return true;
+    };
+    let p = Path::new(exe);
+    let is_ours = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("hyperdownload.exe"));
+    is_ours || !p.exists()
+}
+
+/// Whether another live program handles `magnet:` links already (for this account, or for the machine).
+/// Returns `false` if the existing HKCU handler is an older `hyperdownload.exe` or points to a missing file.
 #[cfg(windows)]
 pub fn magnet_handled() -> bool {
     use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
     let command = r"Software\Classes\magnet\shell\open\command";
-    CURRENT_USER.open(command).is_ok()
-        || LOCAL_MACHINE.open(command).is_ok()
-        || CURRENT_USER.open(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\magnet\UserChoice").is_ok()
+    if let Ok(k) = CURRENT_USER.open(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\magnet\UserChoice") {
+        let prog_id = k.get_string("ProgId").unwrap_or_default();
+        if !prog_id.is_empty() && !prog_id.eq_ignore_ascii_case(MAGNET_PROGID) {
+            return true;
+        }
+    }
+    if let Ok(k) = CURRENT_USER.open(command) {
+        let cmd = k.get_string("").unwrap_or_default();
+        if !magnet_command_is_ours_or_missing(&cmd) {
+            return true;
+        }
+        return false;
+    }
+    if let Ok(k) = LOCAL_MACHINE.open(command) {
+        let cmd = k.get_string("").unwrap_or_default();
+        if !magnet_command_is_ours_or_missing(&cmd) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(windows))]

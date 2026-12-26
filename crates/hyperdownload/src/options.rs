@@ -7,14 +7,78 @@ const OPEN: &str = "hd-open-windows-links";
 const OFFER: &str = "hd-offer-clipboard";
 const SLOW: &str = "hd-slow-mode";
 const START: &str = "hd-start-with-windows";
-const SWITCHES: [(&str, bool); 14] = [
+const SWITCHES: [(&str, bool); 15] = [
     (OPEN, true), (OFFER, false), (SLOW, false),
+    ("hd-slow-schedule-enabled", false),
     ("hd-notify-started", true), ("hd-notify-finished", true),
     ("hd-notify-torrents-only", false), ("hd-show-tray", false),
     (START, false), ("hd-sort-by-kind", false), ("hd-ask-files", true),
     ("hd-passthrough", false), ("hd-remember-position", true),
     ("hd-directlook", false), ("hd-video-sites", false),
 ];
+const SCHED_START: &str = "hd-slow-schedule-start";
+const SCHED_END: &str = "hd-slow-schedule-end";
+const SCHED_DAYS: &str = "hd-slow-schedule-days";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurtleSchedule {
+    pub enabled: bool,
+    pub start_min: u16,
+    pub end_min: u16,
+    pub days: u8,
+}
+
+impl Default for TurtleSchedule {
+    fn default() -> Self {
+        Self { enabled: false, start_min: 540, end_min: 1380, days: 0x7F }
+    }
+}
+
+/// Pure check whether `(local_min, weekday_bit)` falls inside a Turtle schedule window.
+/// `weekday_bit` is `0` for Monday through `6` for Sunday. Supports overnight ranges (`start > end`).
+pub fn is_in_turtle_schedule(local_min: u16, weekday_bit: u8, start: u16, end: u16, days: u8) -> bool {
+    if days == 0 || start == end {
+        return false;
+    }
+    let today_on = (days & (1u8 << (weekday_bit % 7))) != 0;
+    let prev_day_on = (days & (1u8 << ((weekday_bit + 6) % 7))) != 0;
+    if start < end {
+        today_on && local_min >= start && local_min < end
+    } else {
+        (today_on && local_min >= start) || (prev_day_on && local_min < end)
+    }
+}
+
+#[cfg(windows)]
+pub fn local_time_min_and_day() -> Option<(u16, u8)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut st = SystemTime::default();
+    unsafe { GetLocalTime(&mut st) };
+    let local_min = st.hour.saturating_mul(60).saturating_add(st.minute);
+    // Windows wDayOfWeek: 0=Sunday..6=Saturday -> convert to 0=Monday..6=Sunday
+    let weekday_bit = ((st.day_of_week + 6) % 7) as u8;
+    Some((local_min, weekday_bit))
+}
+
+#[cfg(not(windows))]
+pub fn local_time_min_and_day() -> Option<(u16, u8)> {
+    None
+}
 const PORT: &str = "listen-port";
 const SPLIT: &str = "split";
 const TEXT: [(&str, &str); 2] = [("hd-player", "built-in"), ("hd-subtitle-language", "tr")];
@@ -65,7 +129,7 @@ impl Options {
         for (key, _) in RATES {
             if let Some(n) = values.get(key).and_then(|v| rate(v).ok()) { values[key] = json!(n); }
         }
-        for (key, min, max) in [(COUNT, 0, 10), (PORT, 1, 65535), (SPLIT, 0, 16)] {
+        for (key, min, max) in [(COUNT, 0, 20), (PORT, 1, 65535), (SPLIT, 0, 16), (SCHED_START, 0, 1439), (SCHED_END, 0, 1439), (SCHED_DAYS, 0, 127)] {
             if let Some(value) = values.get(key) {
                 let n = value.as_u64().or_else(|| value.as_str()?.parse().ok());
                 values[key] = json!(n.filter(|n| (min..=max).contains(n)));
@@ -129,7 +193,7 @@ impl Options {
         for (key, default) in SWITCHES {
             options[key] = json!(boolean(&values[key]).unwrap_or(default).to_string());
         }
-        for (key, default) in RATES.into_iter().chain([(COUNT, 0), (PORT, 6891), (SPLIT, 0)]) {
+        for (key, default) in RATES.into_iter().chain([(COUNT, 0), (PORT, 6891), (SPLIT, 0), (SCHED_START, 540), (SCHED_END, 1380), (SCHED_DAYS, 0x7F)]) {
             options[key] = json!(values[key].as_u64().unwrap_or(default as u64).to_string());
         }
         for (key, default) in TEXT {
@@ -138,6 +202,58 @@ impl Options {
         if let Some(dir) = values["dir"].as_str().filter(|s| !s.is_empty()) { options["dir"] = json!(dir); }
         options["max-connection-per-server"] = options[SPLIT].clone();
         options
+    }
+
+    pub fn slow_mode(&self) -> bool {
+        boolean(&self.0.lock().unwrap()[SLOW]).unwrap_or(false)
+    }
+
+    pub fn alt_limits(&self) -> (u32, u32) {
+        let v = self.0.lock().unwrap();
+        let dl = v[RATES[2].0].as_u64().unwrap_or(RATES[2].1 as u64) as u32;
+        let ul = v[RATES[3].0].as_u64().unwrap_or(RATES[3].1 as u64) as u32;
+        (dl, ul)
+    }
+
+    pub fn normal_limits(&self) -> (u32, u32) {
+        let v = self.0.lock().unwrap();
+        let dl = v[RATES[0].0].as_u64().unwrap_or(RATES[0].1 as u64) as u32;
+        let ul = v[RATES[1].0].as_u64().unwrap_or(RATES[1].1 as u64) as u32;
+        (dl, ul)
+    }
+
+    pub fn max_concurrent(&self) -> u32 {
+        self.0.lock().unwrap()[COUNT].as_u64().unwrap_or(0) as u32
+    }
+
+    pub fn turtle_schedule(&self) -> TurtleSchedule {
+        let v = self.0.lock().unwrap();
+        TurtleSchedule {
+            enabled: boolean(&v["hd-slow-schedule-enabled"]).unwrap_or(false),
+            start_min: v[SCHED_START].as_u64().unwrap_or(540) as u16,
+            end_min: v[SCHED_END].as_u64().unwrap_or(1380) as u16,
+            days: v[SCHED_DAYS].as_u64().unwrap_or(0x7F) as u8,
+        }
+    }
+
+    pub fn stored_proxy(&self) -> Option<Value> {
+        self.0.lock().unwrap().get("proxy").cloned()
+    }
+
+    pub fn save_proxy_json(&self, data: &Path, proxy_val: Value) -> Result<(), String> {
+        let mut values = self.0.lock().unwrap();
+        let mut next = values.clone();
+        next["proxy"] = proxy_val;
+        if next != *values {
+            let tmp = data.join("options.json.tmp");
+            std::fs::write(&tmp, next.to_string()).map_err(|e| e.to_string())?;
+            if let Err(e) = std::fs::rename(&tmp, data.join("options.json")) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(e.to_string());
+            }
+            *values = next;
+        }
+        Ok(())
     }
 
     pub fn traffic(&self) -> Traffic {
@@ -162,9 +278,16 @@ impl Options {
             if let Some(value) = changes.get(key) { next[key] = json!(rate(value)?); }
         }
         if let Some(value) = changes.get(COUNT) {
-            let count = value.as_u64().or_else(|| value.as_str()?.parse().ok()).filter(|&n| n <= 10)
-                .ok_or("Choose 1–10 downloads or 0 for unlimited.")?;
+            let count = value.as_u64().or_else(|| value.as_str()?.parse().ok()).filter(|&n| n <= 20)
+                .ok_or("Choose 1–20 downloads or 0 for unlimited.")?;
             next[COUNT] = json!(count);
+        }
+        for (key, low, high) in [(SCHED_START, 0u64, 1439u64), (SCHED_END, 0, 1439), (SCHED_DAYS, 0, 127)] {
+            if let Some(value) = changes.get(key) {
+                let n = value.as_u64().or_else(|| value.as_str()?.parse().ok()).filter(|n| (low..=high).contains(n))
+                    .ok_or_else(|| format!("{key} needs a number from {low} to {high}."))?;
+                next[key] = json!(n);
+            }
         }
         if let Some(value) = changes.get("dir") {
             let dir = value.as_str().ok_or("Choose a download folder.")?;
@@ -225,6 +348,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turtle_schedule_handles_same_day_overnight_and_days() {
+        // Same-day 09:00..23:00 on Mon-Fri (bits 0..4 => 0x1F)
+        assert!(is_in_turtle_schedule(9 * 60, 0, 540, 1380, 0x1F));
+        assert!(!is_in_turtle_schedule(8 * 60 + 59, 0, 540, 1380, 0x1F));
+        assert!(!is_in_turtle_schedule(23 * 60, 0, 540, 1380, 0x1F));
+        assert!(!is_in_turtle_schedule(12 * 60, 5, 540, 1380, 0x1F)); // Saturday off
+        // Overnight 22:00..06:00 on Monday only (bit 0)
+        assert!(is_in_turtle_schedule(22 * 60, 0, 1320, 360, 0x01)); // Mon 22:00
+        assert!(is_in_turtle_schedule(2 * 60, 1, 1320, 360, 0x01));  // Tue 02:00 (from Mon window)
+        assert!(!is_in_turtle_schedule(2 * 60, 0, 1320, 360, 0x01)); // Mon 02:00 (Sun off)
+        assert!(!is_in_turtle_schedule(12 * 60, 0, 540, 540, 0x7F)); // empty range
+        assert!(!is_in_turtle_schedule(12 * 60, 0, 540, 1380, 0x00)); // no days
+    }
+
+    #[test]
     fn invalid_changes_leave_the_entire_previous_file_in_place() {
         let data = tempfile::tempdir().unwrap();
         let options = Options::read(data.path());
@@ -274,7 +412,7 @@ mod tests {
         let restored = Options::read(dir.path());
         let t = restored.traffic();
         assert_eq!((t.count, t.down, t.up), (3, 1 << 20, 128 << 10));
-        assert!(restored.change(dir.path(), &json!({"max-concurrent-downloads": 11, "hd-slow-mode": false})).is_err());
+        assert!(restored.change(dir.path(), &json!({"max-concurrent-downloads": 21, "hd-slow-mode": false})).is_err());
         assert_eq!(restored.export(json!({}))[SLOW], "true");
         restored.change(dir.path(), &json!({"hd-slow-mode": false})).unwrap();
         assert_eq!(restored.traffic().down, 4 << 20);

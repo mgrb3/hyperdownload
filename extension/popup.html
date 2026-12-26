@@ -2,44 +2,91 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>hyperdownload</title>
+<title>HyperDownload</title>
 <style>
-  :root { color-scheme: dark light; --ember: #ff6a1a; --bg: #141416; --ink: #f2f0ec; --dim: #9d9ba2; --line: #2a2a2f; }
-  @media (prefers-color-scheme: light) { :root { --bg: #fafafa; --ink: #18181b; --dim: #5f5d64; --line: #e4e4e7; } }
-  body { margin: 0; width: 300px; background: var(--bg); color: var(--ink); font: 13px "Segoe UI", system-ui, sans-serif; }
-  :lang(ko) { word-break: keep-all; }
+  :root { color-scheme: dark light; --ember: #ff6a1a; --bg: #141416; --ink: #f2f0ec; --dim: #9d9ba2; --line: #2a2a2f; --ok: #4ade80; }
+  @media (prefers-color-scheme: light) { :root { --bg: #fafafa; --ink: #18181b; --dim: #5f5d64; --line: #e4e4e7; --ok: #15803d; } }
+  body { margin: 0; width: 320px; background: var(--bg); color: var(--ink); font: 13px "Segoe UI", system-ui, sans-serif; }
   header { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
   header img { width: 28px; height: 28px; }
+  header .title { flex: 1; min-width: 0; }
   header b { font-size: 15px; }
   .state { font-size: 12px; color: var(--dim); }
-  .state.ok { color: #4ade80; }
+  .state.ok { color: var(--ok); }
   .state.bad { color: #f87171; }
-  section { padding: 8px 16px 14px; border-top: 1px solid var(--line); }
-  label { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
+  section { padding: 8px 16px 12px; border-top: 1px solid var(--line); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  label { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 7px 0; }
   input[type="number"] { width: 64px; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
-  textarea { width: 100%; box-sizing: border-box; height: 64px; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: 12px ui-monospace, monospace; resize: vertical; }
+  input[type="text"] { width: 100%; box-sizing: border-box; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: 12px ui-monospace, monospace; margin-top: 4px; }
+  textarea { width: 100%; box-sizing: border-box; height: 58px; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: 12px ui-monospace, monospace; resize: vertical; }
   input[type="checkbox"] { accent-color: var(--ember); width: 16px; height: 16px; }
+  button { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; font: 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  button:hover { border-color: var(--ember); color: var(--ember); }
+  button.link { border: none; padding: 0; color: var(--dim); }
+  button.link:hover { color: var(--ember); }
+  button.turtle-on { border-color: var(--ok); color: var(--ok); }
+  .header-actions { display: flex; align-items: center; gap: 6px; }
   .hint { font-size: 11px; color: var(--dim); margin-top: 6px; }
-  .log { margin-top: 6px; max-height: 150px; overflow-y: auto; font-size: 12px; }
+  .err { font-size: 11px; color: #f87171; margin-top: 4px; min-height: 14px; }
+  .live-item { padding: 4px 0; }
+  .live-top { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .live-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .live-meta { font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .bar { height: 4px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 3px; }
+  .bar > div { height: 100%; background: var(--ember); }
+  .log { margin-top: 4px; max-height: 130px; overflow-y: auto; font-size: 12px; }
   .log div { padding: 3px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .log span { color: var(--dim); }
-  .log .taken span { color: #4ade80; }
+  .log .taken span { color: var(--ok); }
+  .perm-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 16px; border-top: 1px solid var(--line); font-size: 11px; color: #f59e0b; }
 </style>
 </head>
 <body>
 <header>
   <img src="icons/48.png" alt="">
-  <div><b>hyperdownload</b><div class="state" id="state">…</div></div>
+  <div class="title"><b>HyperDownload</b><div class="state" id="state">…</div></div>
+  <div class="header-actions">
+    <button id="turtleBtn" type="button" hidden title="Toggle Turtle (slow) mode">Turtle</button>
+    <button id="openApp" type="button" title="Open HyperDownload in RustyFiles">Open</button>
+  </div>
 </header>
-<section>
-  <label><span data-i18n="takeOverDownloads">Take over downloads</span> <input type="checkbox" id="enabled"></label>
-  <label><span data-i18n="leaveSmallerThanMb">Leave files smaller than (MB) to the browser</span> <input type="number" id="minMb" min="0" step="0.5"></label>
-  <div data-i18n="excludedSitesLabel">Sites left to the browser (one per line)</div>
-  <textarea id="excluded" placeholder="example.com"></textarea>
-  <div class="hint" data-i18n="altClickHint">Hold Alt while clicking a link to let the browser download it.</div>
+<div class="perm-banner" id="permBanner" hidden>
+  <span>Site access needed for cookies &amp; auto-catch.</span>
+  <button id="grantPerm" type="button">Grant access</button>
+</div>
+<section id="liveSection" hidden>
+  <div class="row">
+    <span id="liveSummary">Active downloads</span>
+    <span>
+      <button id="pauseAll" type="button">Pause all</button>
+      <button id="resumeAll" type="button">Resume all</button>
+    </span>
+  </div>
+  <div id="liveList"></div>
+  <div class="hint" id="liveMore" hidden></div>
+  <div class="err" id="liveErr" hidden></div>
 </section>
 <section>
-  <div data-i18n="lastDownloadsHeading">Last downloads</div>
+  <label>Take over downloads <input type="checkbox" id="enabled"></label>
+  <label>Show in right-click menu <input type="checkbox" id="contextMenu"></label>
+  <label>Skip private/incognito downloads <input type="checkbox" id="skipPrivate"></label>
+  <label>Leave files smaller than (MB) to the browser <input type="number" id="minMb" min="0" step="0.5"></label>
+  <div>Skip file extensions (comma-separated)</div>
+  <input type="text" id="skipExts" placeholder="pdf, html, svg">
+  <div class="row" style="margin-top:8px">
+    <span>Sites left to the browser</span>
+    <button id="excludeSite" type="button">Exclude this site</button>
+  </div>
+  <textarea id="excluded" placeholder="example.com"></textarea>
+  <div class="hint">Hold Alt while clicking a link to let the browser download it.</div>
+  <div class="err" id="saveErr"></div>
+</section>
+<section>
+  <div class="row">
+    <span>Last downloads</span>
+    <button id="clearLog" class="link" type="button">Clear</button>
+  </div>
   <div id="log" class="log"></div>
 </section>
 <script src="popup.js"></script>

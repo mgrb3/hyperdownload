@@ -119,21 +119,44 @@ pub fn from_url(url: &str) -> Option<String> {
     String::from_utf8(percent_decode(last)).ok().filter(|n| !n.trim().is_empty())
 }
 
-/// A name Windows takes: no `<>:"/\|?*` or control characters, no trailing dots or spaces, not a device name (`CON`, `NUL`, `COM1`…),
-/// at most 200 characters (the folder's path still needs room). `download` when nothing is left.
+fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A name Windows takes: no `<>:"/\|?*`, control, or BiDi override characters, no trailing dots or spaces, not a device name (`CON`, `NUL`, `COM1`…),
+/// at most 200 UTF-8 bytes (keeping the extension and valid UTF-8 boundaries). `download` when nothing is left.
 pub fn safe(name: &str) -> String {
-    let mut s: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
-    let trimmed = s.trim().trim_end_matches(['.', ' ']).to_string();
-    s = trimmed;
-    if s.chars().count() > 200 {
-        // keep the extension
+    let mut s: String = name.chars().filter(|&c| !is_bidi_format(c)).map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    if s.len() > 200 {
+        // keep the extension when it fits
         let (stem, ext) = split_ext(&s);
-        let keep = 200usize.saturating_sub(ext.chars().count());
-        s = stem.chars().take(keep).collect::<String>() + ext;
+        let max_stem = 200usize.saturating_sub(ext.len());
+        let mut cut = 0;
+        for (idx, ch) in stem.char_indices() {
+            if idx + ch.len_utf8() > max_stem {
+                break;
+            }
+            cut = idx + ch.len_utf8();
+        }
+        s = if max_stem > 0 && cut > 0 {
+            format!("{}{ext}", &stem[..cut])
+        } else {
+            let mut full_cut = 0;
+            for (idx, ch) in s.char_indices() {
+                if idx + ch.len_utf8() > 200 {
+                    break;
+                }
+                full_cut = idx + ch.len_utf8();
+            }
+            s[..full_cut].to_string()
+        };
+        s = s.trim_end_matches(['.', ' ']).to_string();
     }
-    let stem = split_ext(&s).0.to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    // Windows reserves device names regardless of multiple extensions (e.g. CON.tar.gz) or spaces before the dot.
+    let first_part = s.split('.').next().unwrap_or(&s).trim_end().to_ascii_uppercase();
+    let device = matches!(first_part.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (first_part.len() == 4 && (first_part.starts_with("COM") || first_part.starts_with("LPT")) && first_part.as_bytes()[3].is_ascii_digit());
     if device {
         s.insert(0, '_');
     }
@@ -148,14 +171,14 @@ fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
-/// `dir\name` when it is free, else `dir\name (2).ext`, `(3)`… (neither the file nor its unfinished part may be there).
+/// `dir\name` when it is free, else `dir\name (1).ext`, `(2)`… (neither the file nor its unfinished part may be there).
 pub fn free_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let first = dir.join(name);
     if !taken(&first) {
         return first;
     }
     let (stem, ext) = split_ext(name);
-    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !taken(p)).unwrap_or(first)
+    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !taken(p)).unwrap_or(first)
 }
 
 #[cfg(test)]
@@ -185,21 +208,25 @@ mod tests {
         assert_eq!(safe(r#"a<b>c:d"e/f\g|h?i*.txt"#), "a_b_c_d_e_f_g_h_i_.txt");
         assert_eq!(safe("name. . "), "name");
         assert_eq!(safe("CON.txt"), "_CON.txt");
+        assert_eq!(safe("CON.tar.gz"), "_CON.tar.gz");
         assert_eq!(safe("com1"), "_com1");
         assert_eq!(safe("COMPUTER.txt"), "COMPUTER.txt");
         assert_eq!(safe("   "), "download");
         let long = "x".repeat(300) + ".iso";
         let s = safe(&long);
-        assert_eq!(s.chars().count(), 200);
+        assert_eq!(s.len(), 200);
         assert!(s.ends_with(".iso"));
+        let emoji = "😀".repeat(80) + ".zip";
+        let se = safe(&emoji);
+        assert!(se.len() <= 200 && se.ends_with(".zip"));
     }
 
     #[test]
     fn a_taken_name_gets_a_number_before_its_extension() {
         let dir = Path::new(r"C:\d");
-        let taken = [PathBuf::from(r"C:\d\a.zip"), PathBuf::from(r"C:\d\a (2).zip")];
-        assert_eq!(free_path(dir, "a.zip", |p| taken.iter().any(|t| t == p)), PathBuf::from(r"C:\d\a (3).zip"));
+        let taken = [PathBuf::from(r"C:\d\a.zip"), PathBuf::from(r"C:\d\a (1).zip")];
+        assert_eq!(free_path(dir, "a.zip", |p| taken.iter().any(|t| t == p)), PathBuf::from(r"C:\d\a (2).zip"));
         assert_eq!(free_path(dir, "b.zip", |p| taken.iter().any(|t| t == p)), PathBuf::from(r"C:\d\b.zip"));
-        assert_eq!(free_path(dir, "noext", |_p| _p == Path::new(r"C:\d\noext")), PathBuf::from(r"C:\d\noext (2)"));
+        assert_eq!(free_path(dir, "noext", |_p| _p == Path::new(r"C:\d\noext")), PathBuf::from(r"C:\d\noext (1)"));
     }
 }
