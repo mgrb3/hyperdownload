@@ -33,6 +33,10 @@ struct Rules {
     away: AtomicBool,
     /// Answers after this many send their head and then close.
     only_heads_after: Option<usize>,
+    /// Sent as the answer's Content-Encoding (the body is then what goes over the wire), whatever the client asked for.
+    encoding: Option<&'static str>,
+    /// The Accept-Encoding of the last request.
+    accepted: Mutex<Option<String>>,
 }
 
 struct Server {
@@ -66,9 +70,13 @@ fn body(len: usize) -> Vec<u8> {
 }
 
 fn serve(len: usize, rules: Rules) -> Server {
+    serve_bytes(body(len), rules)
+}
+
+fn serve_bytes(body: Vec<u8>, rules: Rules) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let s = Server { port, body: Arc::new(body(len)), rules: Arc::new(rules), sent: Arc::default(), answers: Arc::default(), stop: Arc::default() };
+    let s = Server { port, body: Arc::new(body), rules: Arc::new(rules), sent: Arc::default(), answers: Arc::default(), stop: Arc::default() };
     let (body, rules, sent, answers, stop) = (s.body.clone(), s.rules.clone(), s.sent.clone(), s.answers.clone(), s.stop.clone());
     thread::spawn(move || {
         for conn in listener.incoming() {
@@ -106,6 +114,7 @@ fn answer(conn: TcpStream, body: &[u8], rules: &Rules, sent: &AtomicU64, answers
                     }
                 }
                 "if-range" => if_range = Some(v.to_string()),
+                "accept-encoding" => *rules.accepted.lock().unwrap() = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -145,6 +154,9 @@ fn answer(conn: TcpStream, body: &[u8], rules: &Rules, sent: &AtomicU64, answers
     }
     if let Some(e) = &etag {
         head.push_str(&format!("ETag: {e}\r\n"));
+    }
+    if let Some(e) = rules.encoding {
+        head.push_str(&format!("Content-Encoding: {e}\r\n"));
     }
     if let Some(d) = &rules.disposition {
         head.push_str(&format!("Content-Disposition: {d}\r\n"));
@@ -1068,4 +1080,52 @@ fn a_server_that_refuses_extra_connections_finishes_on_the_first_stream() {
     let p = done_path(&d);
     assert_eq!(std::fs::read(&p).unwrap(), *s.body);
     assert!(!part_of(&p).exists() && !state_of(&p).exists());
+}
+
+fn gzipped(plain: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(plain).unwrap();
+    e.finish().unwrap()
+}
+
+#[test]
+fn a_file_the_server_sends_compressed_is_saved_as_the_file_itself() {
+    let plain = body(3 * MB + 17);
+    for ranges in [false, true] {
+        let s = serve_bytes(gzipped(&plain), Rules { ranges, encoding: Some("gzip"), ..Default::default() });
+        let dir = folder(if ranges { "gzip-ranges" } else { "gzip" });
+        let d = Download::start(Request { url: url(&s, "setup.exe"), dir: dir.clone(), connections: 4, ..Default::default() });
+        let p = done_path(&d);
+        assert!(std::fs::read(&p).unwrap() == plain, "the saved file is not the program (ranges: {ranges})");
+        assert_eq!(s.rules.accepted.lock().unwrap().as_deref(), Some("identity"));
+        assert!(!part_of(&p).exists() && !state_of(&p).exists());
+    }
+}
+
+#[test]
+fn a_compressed_file_that_is_meant_to_be_one_stays_as_it_is() {
+    let packed = gzipped(&body(9 * MB));
+    // named by the address, or by the server alone; whole, or in ranges through several connections
+    for (i, (ranges, path, disposition)) in [(false, "backup.tar.gz", None), (true, "backup.tar.gz", None), (true, "get", Some("attachment; filename=backup.tar.gz"))].into_iter().enumerate() {
+        let s = serve_bytes(packed.clone(), Rules { ranges, encoding: Some("gzip"), disposition: disposition.map(Into::into), ..Default::default() });
+        let d = Download::start(Request { url: url(&s, path), dir: folder(&format!("gzip-meant-{i}")), connections: 4, ..Default::default() });
+        assert!(std::fs::read(done_path(&d)).unwrap() == packed, "case {i}");
+    }
+}
+
+#[test]
+fn a_compression_we_cannot_undo_and_a_cut_compressed_file_fail_instead_of_saving_a_broken_file() {
+    let s = serve(MB, Rules { ranges: true, encoding: Some("br"), ..Default::default() });
+    let dir = folder("brotli");
+    let d = Download::start(Request { url: url(&s, "setup.exe"), dir: dir.clone(), ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("br")));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let mut cut = gzipped(&body(MB));
+    cut.truncate(MB / 2);
+    let s = serve_bytes(cut, Rules { encoding: Some("gzip"), ..Default::default() });
+    let dir = folder("gzip-cut");
+    let d = Download::start(Request { url: url(&s, "setup.exe"), dir: dir.clone(), ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(_)));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
