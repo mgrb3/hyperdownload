@@ -41,8 +41,11 @@ pub(crate) struct Probe {
     pub name: Option<String>,
     pub validator: Option<String>,
     /// The body of that first answer when the server does not do ranges: it is the download itself (no second request).
-    pub body: Option<ureq::BodyReader<'static>>,
+    /// (Undone already when the server compressed it for the way: what is read here is the file.)
+    pub body: Option<Body>,
 }
+
+pub(crate) type Body = Box<dyn Read + Send>;
 
 /// An answer that is not a success.
 #[derive(Debug)]
@@ -53,6 +56,8 @@ pub(crate) enum Fail {
     Useless(String),
     /// Anything that may pass (a 5xx, a lost connection, a timeout).
     Again(String),
+    /// The file came compressed in a way we cannot undo (its name): saving it would leave a broken file.
+    Packed(String),
 }
 
 impl std::fmt::Display for Fail {
@@ -60,6 +65,7 @@ impl std::fmt::Display for Fail {
         match self {
             Fail::Refused(code) => write!(f, "the server refused the download (HTTP {code})"),
             Fail::Useless(e) | Fail::Again(e) => f.write_str(e),
+            Fail::Packed(how) => write!(f, "the server sent the file compressed in a way hyperdownload cannot open ({how})"),
         }
     }
 }
@@ -138,8 +144,10 @@ pub fn test_proxy(cfg: &ProxyConfig, url: &str) -> Result<(u16, u64, String), St
 }
 
 fn get_once(cfg: &ProxyConfig, agent: &ureq::Agent, url: &str, req: &Request, cookie: bool, range: Option<(u64, Option<u64>)>, validator: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, Fail> {
+    // The file as it is, not compressed for the way: without this line a server may choose any compression (RFC 9110 §12.5.3), and
+    // the compressed bytes were saved under the file's name.
     // (connections are kept apart by their proxy, so one that is open is not used for another one)
-    let mut r = agent.get(url).config().proxy(proxy::for_address(cfg, url).map_err(Fail::Again)?).build();
+    let mut r = agent.get(url).config().proxy(proxy::for_address(cfg, url).map_err(Fail::Again)?).build().header("Accept-Encoding", "identity");
     if let Some((from, to)) = range {
         let to = to.map(|t| t.to_string()).unwrap_or_default();
         r = r.header("Range", format!("bytes={from}-{to}"));
@@ -170,6 +178,33 @@ fn header(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String>
     })
 }
 
+/// The file's name: what the server calls it, else what the address says.
+fn name_of(resp: &ureq::http::Response<ureq::Body>, url: &str) -> Option<String> {
+    header(resp, "content-disposition").and_then(|d| crate::names::from_disposition(&d)).or_else(|| crate::names::from_url(url))
+}
+
+/// The compression the server put on the answer, `None` for the file as it is. Some send it although `identity` was asked for (a file
+/// that is stored compressed).
+fn packed(resp: &ureq::http::Response<ureq::Body>, name: Option<&str>) -> Option<String> {
+    let how = header(resp, "content-encoding")?.trim().to_ascii_lowercase();
+    if how.is_empty() || how == "identity" {
+        return None;
+    }
+    // a server that calls `backup.tar.gz` "gzip-encoded" means the file itself, as browsers take it too
+    let gz = matches!(how.as_str(), "gzip" | "x-gzip");
+    let own = name.is_some_and(|n| [".gz", ".tgz", ".svgz"].iter().any(|end| n.to_ascii_lowercase().ends_with(end)));
+    (!(gz && own)).then_some(how)
+}
+
+/// `body` with the compression `how` undone. A cut or damaged one is a read error, never a short file.
+fn unpacked(body: Body, how: &str) -> Result<Body, Fail> {
+    match how {
+        "gzip" | "x-gzip" => Ok(Box::new(flate2::read::MultiGzDecoder::new(body))),
+        "deflate" => Ok(Box::new(flate2::read::ZlibDecoder::new(body))),
+        _ => Err(Fail::Packed(how.to_string())),
+    }
+}
+
 /// `bytes 0-0/12345` → 12345 (`*` for an unknown size → None).
 pub(crate) fn total_of_content_range(v: &str) -> Option<u64> {
     v.rsplit('/').next()?.trim().parse().ok()
@@ -192,23 +227,35 @@ pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
         return Err(Fail::Again(format!("HTTP {status}")));
     }
     let url = resp.get_uri().to_string();
-    let name = header(&resp, "content-disposition").and_then(|d| crate::names::from_disposition(&d)).or_else(|| crate::names::from_url(&url));
+    let name = name_of(&resp, &url);
     // RFC 9110 §13.1.5: If-Range accepts only a strong quoted entity-tag ("...") or an HTTP-date.
     // Some servers (e.g. Dropbox) send an unquoted ETag; sending it in If-Range causes 403.
     let validator = header(&resp, "etag")
         .filter(|e| e.starts_with('"') && e.ends_with('"') && e.len() >= 2)
         .or_else(|| header(&resp, "last-modified"));
+    if let Some(how) = packed(&resp, name.as_deref()) {
+        // Sizes and ranges count the compressed bytes: such a file comes in one stream, with its length known only at its end.
+        if status == 206 {
+            let cr = header(&resp, "content-range").unwrap_or_default();
+            let whole = cr.strip_prefix("bytes 0-").and_then(|v| v.split_once('/')).and_then(|(last, all)| Some((last.trim().parse::<u64>().ok()?, all.trim().parse::<u64>().ok()?)));
+            if whole.is_none_or(|(last, all)| last.checked_add(1) != Some(all)) {
+                return Err(Fail::Packed(how));
+            }
+        }
+        let body = unpacked(Box::new(resp.into_body().into_reader()), &how)?;
+        return Ok(Probe { url, total: None, ranges: false, name, validator, body: Some(body) });
+    }
     if status == 206 {
         let cr = header(&resp, "content-range");
         let total = cr.as_deref().and_then(total_of_content_range);
         let starts_at_zero = cr.as_deref().is_some_and(|v| v.starts_with("bytes 0-"));
         // (only with the total known: an unknown total takes the path without ranges, where nothing checks the length, and a capped
         // range would be saved as the whole file)
-        let body = if starts_at_zero && total.is_some() { Some(resp.into_body().into_reader()) } else { None };
+        let body = if starts_at_zero && total.is_some() { Some(Box::new(resp.into_body().into_reader()) as Body) } else { None };
         return Ok(Probe { url, total, ranges: total.is_some(), name, validator, body });
     }
     let total = header(&resp, "content-length").and_then(|v| v.trim().parse().ok());
-    Ok(Probe { url, total, ranges: false, name, validator, body: Some(resp.into_body().into_reader()) })
+    Ok(Probe { url, total, ranges: false, name, validator, body: Some(Box::new(resp.into_body().into_reader())) })
 }
 
 /// The body for `[from, to)` of the file. `Err` when the server does not answer that range as asked (it changed, or no ranges now).
@@ -230,6 +277,10 @@ pub(crate) fn fetch(agent: &ureq::Agent, url: &str, req: &Request, from: u64, to
     let starts = header(&resp, "content-range").and_then(|v| v.strip_prefix("bytes ")?.split('-').next()?.trim().parse::<u64>().ok());
     if starts != Some(from) {
         return Err(Fail::Useless("the server answered another range".into()));
+    }
+    // (the first look found the file as it is: compressed bytes in the middle of it would break it)
+    if let Some(how) = packed(&resp, name_of(&resp, url).as_deref()) {
+        return Err(Fail::Useless(format!("the server compressed a part of the file ({how})")));
     }
     Ok(resp.into_body().into_reader())
 }

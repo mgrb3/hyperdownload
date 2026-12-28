@@ -986,7 +986,7 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
                 }
                 continue;
             }
-            Err(f @ (Fail::Refused(_) | Fail::Useless(_))) => return Err(Phase::Failed(f.to_string())),
+            Err(f @ (Fail::Refused(_) | Fail::Useless(_) | Fail::Packed(_))) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
                 tries += 1;
                 // An address that fails before it answers at all, twice in a row (a redirect without a Location header, a link tied to
@@ -1368,7 +1368,7 @@ fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool) -> bool {
 
 /// A worker: takes a piece (a free one, else half of the biggest), fetches it, until nothing is left or it is told to stop.
 /// Its run is over once the leader left it ([`Shared::leave_run`]): it then ends without touching anything.
-fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, ureq::BodyReader<'static>)>) {
+fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, net::Body)>) {
     let stopped = || shared.stopped() || shared.run.load(Ordering::SeqCst) != run;
     let mut buf = vec![0u8; BUF];
     let (mut claimed_ix, mut initial) = match initial_claim {
