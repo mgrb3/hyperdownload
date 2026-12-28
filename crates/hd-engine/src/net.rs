@@ -49,6 +49,8 @@ pub(crate) struct Probe {
 pub(crate) enum Fail {
     /// The server said no (4xx): asking again will not help.
     Refused(u16),
+    /// The server answered, with something that is of no use: asking again rarely helps.
+    Useless(String),
     /// Anything that may pass (a 5xx, a lost connection, a timeout).
     Again(String),
 }
@@ -57,7 +59,7 @@ impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fail::Refused(code) => write!(f, "the server refused the download (HTTP {code})"),
-            Fail::Again(e) => f.write_str(e),
+            Fail::Useless(e) | Fail::Again(e) => f.write_str(e),
         }
     }
 }
@@ -67,17 +69,19 @@ fn get(agent: &ureq::Agent, url: &str, req: &Request, range: Option<(u64, Option
 }
 
 fn get_through(cfg: &ProxyConfig, agent: &ureq::Agent, url: &str, req: &Request, range: Option<(u64, Option<u64>)>, validator: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, Fail> {
+    let first = url;
     let mut url = url.to_string();
     for hop in 0..=MAX_REDIRECTS {
-        // the cookie is for the first address only: it does not follow a redirect
-        let resp = get_once(cfg, agent, &url, req, hop == 0, range, validator)?;
+        // the cookie is the first address's site's: it follows a redirect there, as in a browser, and to nowhere else
+        let cookie = hop == 0 || crate::job::cookie_allowed(first, &url);
+        let resp = get_once(cfg, agent, &url, req, cookie, range, validator)?;
         if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(resp);
         }
         let to = header(&resp, "location").ok_or_else(|| Fail::Again("a redirect without an address".into()))?;
-        url = redirected(&url, &to).ok_or_else(|| Fail::Again("a redirect to an address that is not http or https".into()))?;
+        url = redirected(&url, &to).ok_or_else(|| Fail::Useless("a redirect to an address that is not http or https".into()))?;
     }
-    Err(Fail::Again("too many redirects".into()))
+    Err(Fail::Useless("too many redirects".into()))
 }
 
 /// Where a `Location` leads from `base` (RFC 3986 §5.2): it may be a whole address or only a part of one.
@@ -172,7 +176,11 @@ pub(crate) fn total_of_content_range(v: &str) -> Option<u64> {
 }
 
 pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
-    let resp = get(agent, &req.url, req, Some((0, None)), None)?;
+    let mut resp = get(agent, &req.url, req, Some((0, None)), None)?;
+    // (an empty file has no first byte: many servers refuse the range for it, and it could not be downloaded)
+    if resp.status().as_u16() == 416 {
+        resp = get(agent, &req.url, req, None, None)?;
+    }
     let status = resp.status().as_u16();
     if status == 429 {
         return Err(Fail::Again("HTTP 429".into()));
@@ -213,12 +221,15 @@ pub(crate) fn fetch(agent: &ureq::Agent, url: &str, req: &Request, from: u64, to
     if (400..500).contains(&status) && status != 416 {
         return Err(Fail::Refused(status));
     }
+    if status >= 500 {
+        return Err(Fail::Again(format!("HTTP {status}")));
+    }
     if status != 206 {
-        return Err(Fail::Again(format!("the server did not answer the range (HTTP {status})")));
+        return Err(Fail::Useless(format!("the server did not answer the range (HTTP {status}): the file may have changed")));
     }
     let starts = header(&resp, "content-range").and_then(|v| v.strip_prefix("bytes ")?.split('-').next()?.trim().parse::<u64>().ok());
     if starts != Some(from) {
-        return Err(Fail::Again("the server answered another range".into()));
+        return Err(Fail::Useless("the server answered another range".into()));
     }
     Ok(resp.into_body().into_reader())
 }
@@ -312,10 +323,17 @@ mod tests {
         let seen = through.clone();
         let proxy = listen(move |mut c| {
             let h = head(&mut c);
-            let port = h.split_whitespace().nth(1).unwrap().rsplit(':').next().unwrap().parse().unwrap();
-            seen.lock().unwrap().push(h);
-            c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-            pass_on(c, port);
+            seen.lock().unwrap().push(h.clone());
+            // as many proxies do: a tunnel for https only
+            if h.starts_with("CONNECT") {
+                let _ = c.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            let (host, path) = h.split_whitespace().nth(1).unwrap().strip_prefix("http://").unwrap().split_once('/').unwrap();
+            let mut site = TcpStream::connect(host).unwrap();
+            let own: String = h.lines().skip(1).filter(|l| !l.to_ascii_lowercase().starts_with("proxy-")).map(|l| format!("{l}\r\n")).collect();
+            site.write_all(format!("GET /{path} HTTP/1.1\r\n{own}").as_bytes()).unwrap();
+            let _ = std::io::copy(&mut site, &mut c);
         });
         let req = Request { cookie: Some("sid=1".into()), ..Default::default() };
         let url = format!("http://127.0.0.1:{first}/start");
@@ -324,13 +342,25 @@ mod tests {
         assert_eq!(resp.into_body().read_to_string().unwrap(), "ok");
         let through = through.lock().unwrap();
         assert_eq!(through.len(), 1, "the second host goes without the proxy");
-        assert!(through[0].starts_with(&format!("CONNECT 127.0.0.1:{first} ")));
+        assert!(through[0].starts_with(&format!("GET http://127.0.0.1:{first}/start ")), "{}", through[0]);
         // me:p:w
         assert!(through[0].to_ascii_lowercase().contains("proxy-authorization: basic bwu6cdp3"), "{}", through[0]);
-        assert!(!through[0].contains("sid="), "the proxy does not get the site's cookie");
         let asked = asked.lock().unwrap();
         assert!(asked[0].contains("sid=1") && !asked[1].contains("sid=1"), "the cookie stays with the first address");
         assert!(asked.iter().all(|h| !h.to_ascii_lowercase().contains("proxy-authorization")), "no site gets the proxy's password");
+    }
+
+    /// What a proxy sees of an https address is the host and no more.
+    #[test]
+    fn an_https_address_goes_through_a_tunnel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy = listen(move |mut c| tx.send(head(&mut c)).unwrap());
+        let req = Request { cookie: Some("sid=1".into()), ..Default::default() };
+        let cfg = manual(format!("127.0.0.1:{proxy}"), "");
+        assert!(get_through(&cfg, &agent(), "https://files.example/secret?key=1", &req, None, None).is_err());
+        let asked = rx.recv().unwrap();
+        assert!(asked.starts_with("CONNECT files.example:443 "), "{asked}");
+        assert!(!asked.contains("secret") && !asked.contains("sid="), "{asked}");
     }
 
     #[test]

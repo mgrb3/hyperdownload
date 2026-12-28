@@ -100,6 +100,8 @@ struct Book {
     /// When bytes last came on any connection (or the run began), and whether a worker found that asking again will not help.
     progress_at: Instant,
     gave_up: bool,
+    /// ... because the server refused.
+    refused: bool,
     /// The last try brought nothing, and no connection got anything since.
     trying_again: bool,
     /// Resume was asked for while a pause was still stopping the connections: the download goes on once they have stopped.
@@ -109,6 +111,7 @@ struct Book {
 
 struct Shared {
     global: std::sync::OnceLock<crate::Limit>,
+    on_place: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     limit: crate::Limit,
     req: Request,
     book: Mutex<Book>,
@@ -126,6 +129,7 @@ impl Shared {
     fn new(req: Request) -> Shared {
         Shared {
             global: Default::default(),
+            on_place: Default::default(),
             limit: crate::Limit::new(0),
             book: Mutex::new(Book::new(req.url.clone(), req.cookie.clone(), req.referer.clone())),
             req,
@@ -174,6 +178,10 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(20);
 /// ... and for this long when part of the file is here already: the address is good, so it is the network that is away (a router that
 /// starts again, a laptop between two networks).
 const RECONNECT_FOR: Duration = Duration::from_secs(10 * 60);
+/// ... and after this many tries in this time when the server answers and refuses. (Not at the first one: some refuse a connection
+/// that comes too soon after another, and one of several servers behind an address may be the odd one out.)
+const REFUSED_TRIES: u32 = 4;
+const REFUSED_FOR: Duration = Duration::from_secs(5);
 /// An answer that ended with less than this counts as a try that brought nothing: it is waited before the next. Without that a server
 /// that closes right after its answer's head was asked again thousands of times a second.
 const LITTLE: u64 = 64 * 1024;
@@ -201,7 +209,7 @@ impl Download {
     /// Goes on with a download from its `<file>.hdpart.json`: what was fetched is kept when the file on the server is still the same
     /// (its size and its `ETag` or date); else it starts again. `req.url` and `req.dir` may be left empty (the saved ones are used).
     pub fn continue_from(state: &Path, mut req: Request) -> std::io::Result<Download> {
-        let saved: Saved = serde_json::from_slice(&std::fs::read(state)?).map_err(std::io::Error::other)?;
+        let saved = Saved::read(state)?;
         req.url = saved.url.clone();
         if req.dir.as_os_str().is_empty() {
             req.dir = state.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -219,7 +227,7 @@ impl Download {
     /// A download from its `<file>.hdpart.json`, paused: it shows what it has and goes on at [`Download::resume`] (a program that
     /// starts again lists its unfinished downloads without fetching anything yet).
     pub fn paused_from(state: &Path, mut req: Request) -> std::io::Result<Download> {
-        let saved: Saved = serde_json::from_slice(&std::fs::read(state)?).map_err(std::io::Error::other)?;
+        let saved = Saved::read(state)?;
         req.url = saved.url.clone();
         if req.dir.as_os_str().is_empty() {
             req.dir = state.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -247,6 +255,20 @@ impl Download {
     /// The file it is (or will be) saved as, once known.
     pub fn target(&self) -> Option<PathBuf> {
         self.shared.book.lock().unwrap().target.clone()
+    }
+
+    /// The same while its unfinished file is there: another download may have the name of one that keeps nothing.
+    pub fn own_target(&self) -> Option<PathBuf> {
+        let b = self.shared.book.lock().unwrap();
+        b.target.clone().filter(|_| b.owns_part)
+    }
+
+    /// Whether it is running, and nobody asked it to stop.
+    pub fn is_going(&self) -> bool {
+        let b = self.shared.book.lock().unwrap();
+        matches!(b.phase, Phase::Starting | Phase::Running)
+            && !self.shared.cancel.load(Ordering::SeqCst)
+            && (b.resume_wanted || !self.shared.pause.load(Ordering::SeqCst))
     }
 
     pub fn url(&self) -> String {
@@ -328,6 +350,12 @@ impl Download {
     /// Attach the shared budget before the first resume. Later changes use the same handle.
     pub fn share_limit(&self, global: crate::Limit) {
         let _ = self.shared.global.set(global);
+    }
+
+    /// Called on the download's own thread each time it has its file: `own_target` says which. Whoever keeps a list writes it down
+    /// then, or the file is nobody's when the program is ended a moment later.
+    pub fn on_place(&self, tell: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.on_place.set(Box::new(tell));
     }
 
     pub fn set_limit(&self, rate: u32) { self.shared.limit.set(rate); }
@@ -487,10 +515,22 @@ impl Download {
     fn spawn_leader(&self, saved: Option<Saved>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
+            let mut had = saved.as_ref().map_or(0, Saved::done);
             let mut end = lead(&shared, saved);
             let mut b = shared.book.lock().unwrap();
-            while end == Phase::Paused && std::mem::take(&mut b.resume_wanted) {
-                shared.pause.store(false, Ordering::SeqCst);
+            loop {
+                // The address a link led to can expire while the file comes: the link is asked for a new one. Only when something
+                // came since the last time, so that a server that always refuses is not asked without end.
+                let refused = std::mem::take(&mut b.refused) && matches!(end, Phase::Failed(_)) && b.cookie_url != b.url && b.done() > had;
+                if refused {
+                    b.url = b.cookie_url.clone();
+                    b.replaced = true;
+                } else if end == Phase::Paused && std::mem::take(&mut b.resume_wanted) {
+                    shared.pause.store(false, Ordering::SeqCst);
+                } else {
+                    break;
+                }
+                had = b.done();
                 b.phase = Phase::Starting;
                 b.workers = 0;
                 let saved = b.saved();
@@ -531,6 +571,7 @@ impl Book {
             last_error: None,
             progress_at: Instant::now(),
             gave_up: false,
+            refused: false,
             trying_again: false,
             resume_wanted: false,
             speed: 0,
@@ -563,12 +604,18 @@ impl Book {
     }
 }
 
-/// Removes what an unfinished download from `url` left for `target`: nothing when the state there is another download's.
-pub fn discard_unfinished(target: &Path, url: &str) {
+/// Removes what an unfinished download from one of `urls` (its address, its link) left for `target`: nothing when the state there is
+/// another download's.
+pub fn discard_unfinished(target: &Path, urls: &[&str]) {
     let state = std::fs::read(state_of(target)).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
-    if state.is_some_and(|s| s.url == url) {
+    if state.is_some_and(|s| urls.contains(&s.url.as_str()) || s.link.is_some_and(|l| urls.contains(&l.as_str()))) {
         remove_part(target);
     }
+}
+
+/// Removes what an unfinished download left for `target`, when it can't be gone on with. The caller knows that it was its own.
+pub fn discard_left(target: &Path) {
+    remove_part(target);
 }
 
 /// `<target>.hdpart`, the file while it downloads.
@@ -605,6 +652,30 @@ pub fn take_over_state(target: &Path, kept: &Path) {
             let _ = std::fs::remove_file(old);
         }
     }
+}
+
+/// A name in `dir` that is free, and its unfinished file, made for this download alone. (Two that started at once saw the same name
+/// free, wrote into one file, and both said they were complete.)
+fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+    loop {
+        let target = names::free_path(dir, name, |p| p.exists() || part_of(p).exists());
+        match OpenOptions::new().create_new(true).write(true).open(part_of(&target)) {
+            // (the other one got its whole file between the look and the claim)
+            Ok(file) if target.exists() => {
+                drop(file);
+                let _ = std::fs::remove_file(part_of(&target));
+            }
+            Ok(file) => return Ok((target, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err((target, e)),
+        }
+    }
+}
+
+/// Whether the unfinished file is there with every byte that `saved` says was written.
+fn part_holds(part: &Path, saved: &Saved) -> bool {
+    let written = saved.pieces.iter().filter(|p| p.done > 0).map(Piece::next).max().unwrap_or(0);
+    std::fs::metadata(part).is_ok_and(|m| m.is_file() && m.len() >= written)
 }
 
 fn remove_part(target: &Path) {
@@ -706,7 +777,7 @@ pub fn same_link(a: &str, b: &str) -> bool {
 /// Returns whether a cookie obtained from `from_url` may be sent to `to_url`.
 /// Allows same host and port with the same scheme or an `http` -> `https` upgrade;
 /// rejects `https` -> `http` downgrades, different hosts, and different ports.
-fn cookie_allowed(from_url: &str, to_url: &str) -> bool {
+pub(crate) fn cookie_allowed(from_url: &str, to_url: &str) -> bool {
     let (Some((s1, h1, p1)), Some((s2, h2, p2))) = (url_scope(from_url), url_scope(to_url)) else {
         return false;
     };
@@ -881,11 +952,16 @@ fn turn_to(shared: &Shared, url: String) {
 
 fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl Fn(&str) -> Option<String>) -> Result<net::Probe, Phase> {
     let req = &shared.req;
-    let mut fallback = {
+    // What is asked when the address refuses: the link that was given, when it led there (a site makes a new address for it each
+    // time, and the old one expires), then where the browser had got to.
+    let mut others: std::collections::VecDeque<String> = {
         let mut b = shared.book.lock().unwrap();
+        let given = (b.cookie_url != b.url).then(|| rewrite(&b.cookie_url).unwrap_or_else(|| b.cookie_url.clone()));
         let (first, fb) = prepare_probe(&b.url, req.fallback_url.as_deref(), rewrite);
         b.url = first;
-        fb
+        let given = given.filter(|g| *g != b.url);
+        let fb = fb.filter(|f| Some(f) != given.as_ref());
+        given.into_iter().chain(fb).collect()
     };
     let mut retried_403 = false;
     let mut tries = 0;
@@ -895,10 +971,10 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
         let Some(looked) = probe_or_stop(shared, agent, for_url(&eff, &url)) else { return Err(stop_phase(shared)) };
         match looked {
             Ok(p) => return Ok(p),
-            // refused: once more from the address the browser's own download had reached (a link only a browser may follow, or
+            // refused: once more from the link itself, or from the address the browser's own download had reached (a link only a browser may follow, or
             // one it has used up), or from the pasted URL when the rewritten one was refused, without the cookies when that is another site
-            Err(Fail::Refused(_)) if fallback.is_some() => {
-                turn_to(shared, fallback.take().unwrap_or_default());
+            Err(Fail::Refused(_) | Fail::Useless(_)) if !others.is_empty() => {
+                turn_to(shared, others.pop_front().unwrap_or_default());
                 continue;
             }
             // A server that limits concurrent/rapid requests (e.g. Dropbox) may return 403 right after the browser's own
@@ -910,14 +986,14 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
                 }
                 continue;
             }
-            Err(f @ Fail::Refused(_)) => return Err(Phase::Failed(f.to_string())),
+            Err(f @ (Fail::Refused(_) | Fail::Useless(_))) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
                 tries += 1;
                 // An address that fails before it answers at all, twice in a row (a redirect without a Location header, a link tied to
                 // the browser's session): the address the browser's own download had reached is tried instead, once. Only a refusal
                 // did that, so such a link was asked six times and failed without the other address ever being tried (issue 21).
-                if tries_fallback(tries, fallback.is_some()) {
-                    turn_to(shared, fallback.take().unwrap_or_default());
+                if tries_fallback(tries, !others.is_empty()) {
+                    turn_to(shared, others.pop_front().unwrap_or_default());
                     tries = 0;
                     continue;
                 }
@@ -963,33 +1039,52 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     };
 
     // ---- the name, the file, the pieces
-    let same = saved.as_ref().is_some_and(|s| probe.ranges && s.total == probe.total && (s.validator.is_none() || s.validator == probe.validator));
+    let same_file = saved.as_ref().is_some_and(|s| probe.ranges && s.total == probe.total && (s.validator.is_none() || s.validator == probe.validator));
+    // (the unfinished file can be gone, or cut short, while its state still says what was written in it: the holes were then
+    // filled with zeros and the download ended as complete)
+    let same = same_file && saved.as_ref().is_some_and(|s| part_holds(&part_of(&req.dir.join(&s.name)), s));
     let name = match (&saved, &req.name) {
-        (Some(s), _) if same && !s.name.is_empty() => s.name.clone(),
+        (Some(s), _) if same_file && !s.name.is_empty() => s.name.clone(),
         (_, Some(n)) => names::safe(n),
         _ => names::safe(probe.name.as_deref().unwrap_or("download")),
     };
     // A link the user put in the place of an expired one, or the next address after a refusal, for another file or for a page that asks to sign in: what was fetched stays,
     // for a better link. (A file that changed behind its own link starts again, below.)
-    if !same && saved.is_some() && shared.book.lock().unwrap().replaced {
+    if !same_file && saved.is_some() && shared.book.lock().unwrap().replaced {
         return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
     }
-    if !same && (saved.is_none() || probe.ranges) {
+    // An answer without ranges where there were some, and of another size: most often a page that asks to sign in. It was saved beside
+    // the unfinished file ("f (1).bin") and the download said it was complete.
+    if saved.as_ref().is_some_and(|s| !probe.ranges && s.total != probe.total) {
+        return Phase::Failed("the server sent something else than the file that was started (it may ask to sign in); what was downloaded is kept".into());
+    }
+    if !same {
         // It starts again: what an earlier run left is no use, and it kept its own name from the new file ("f (1).bin").
-        // (An answer without ranges where there were some may be a sign-in page: for that nothing already fetched is thrown away.)
         shared.discard_part();
     }
-    let target = if same { req.dir.join(&name) } else { names::free_path(&req.dir, &name, |p| p.exists() || part_of(p).exists()) };
+    // (deleted while the download was paused: it failed with "cannot find the path")
+    if !req.dir.is_dir()
+        && let Err(e) = std::fs::create_dir_all(&req.dir)
+    {
+        return Phase::Failed(format!("{}: {e}", req.dir.display()));
+    }
     if let Some(total) = probe.total {
         // (what it takes on the disk, not its length: that is the whole size from the start)
-        let existing = if same { on_disk(&part_of(&target)) } else { 0 };
+        let existing = if same { on_disk(&part_of(&req.dir.join(&name))) } else { 0 };
         if let Err(msg) = check_free_space(&req.dir, total, existing, free_space(&req.dir)) {
             return Phase::Failed(msg);
         }
     }
-    let file = match OpenOptions::new().create(true).write(true).truncate(!same).open(part_of(&target)) {
-        Ok(f) => Arc::new(f),
-        Err(e) => return Phase::Failed(format!("{}: {e}", part_of(&target).display())),
+    let place = match same {
+        true => {
+            let target = req.dir.join(&name);
+            OpenOptions::new().write(true).open(part_of(&target)).map_err(|e| (target.clone(), e)).map(|f| (target, f))
+        }
+        false => claim(&req.dir, &name),
+    };
+    let (target, file) = match place {
+        Ok((target, file)) => (target, Arc::new(file)),
+        Err((target, e)) => return Phase::Failed(format!("{}: {e}", part_of(&target).display())),
     };
     if let Some(total) = probe.total.filter(|_| probe.ranges) {
         // (the whole size at once: the pieces are written where they belong. Sparse first: NTFS fills an ordinary file with zeros up to
@@ -1019,10 +1114,12 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         b.streamed = 0;
         b.progress_at = Instant::now();
         b.gave_up = false;
+        b.refused = false;
         b.trying_again = false;
         b.phase = Phase::Running;
         shared.changed.notify_all();
     }
+    if let Some(tell) = shared.on_place.get() { tell(); }
 
     // ---- no ranges: the first answer is the download, in one stream
     if !probe.ranges {
@@ -1252,15 +1349,20 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
 }
 
 /// Whether a connection's failure ends the download: it tried often enough, and no other connection got anything for long either.
-fn gives_up(tries: u32, since_progress: Duration, has_part: bool) -> bool {
-    tries >= MAX_FRUITLESS && since_progress >= if has_part { RECONNECT_FOR } else { GIVE_UP_AFTER }
+/// A server that `answered` is not away: one that keeps refusing said "Reconnecting" for ten minutes before its error was shown.
+fn gives_up(tries: u32, since_progress: Duration, has_part: bool, answered: bool) -> bool {
+    match answered {
+        true => tries >= REFUSED_TRIES && since_progress >= REFUSED_FOR,
+        false => tries >= MAX_FRUITLESS && since_progress >= if has_part { RECONNECT_FOR } else { GIVE_UP_AFTER },
+    }
 }
 
 /// Writes down a try that brought nothing; true when the download is given up with it.
-fn failed_try(b: &mut Book, error: String, tries: u32) -> bool {
+fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool) -> bool {
     b.last_error = Some(error);
     b.trying_again = true;
-    b.gave_up |= gives_up(tries, b.progress_at.elapsed(), b.done() > 0);
+    b.gave_up |= gives_up(tries, b.progress_at.elapsed(), b.done() > 0, answered);
+    b.refused = b.gave_up && answered;
     b.gave_up
 }
 
@@ -1350,7 +1452,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                         } else {
                             tries += 1;
                             b.gave_up |= matches!(f, Fail::Refused(_)) && !throttle;
-                            (false, failed_try(&mut b, f.to_string(), tries))
+                            (false, failed_try(&mut b, f.to_string(), tries, matches!(f, Fail::Refused(_) | Fail::Useless(_))))
                         }
                     };
                     release();
@@ -1436,7 +1538,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
             Some(e) if got < LITTLE => {
                 tries += 1;
                 let Some(mut b) = shared.book_of(run) else { return };
-                Some(failed_try(&mut b, e, tries))
+                Some(failed_try(&mut b, e, tries, false))
             }
             Some(e) => {
                 tries = 0;

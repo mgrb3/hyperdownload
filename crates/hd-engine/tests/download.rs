@@ -415,6 +415,267 @@ fn a_file_changed_on_the_server_meanwhile_starts_again() {
     assert!(!part_of(&target).exists() && !state_of(&target).exists(), "the old unfinished file is gone");
 }
 
+/// A download of `name` paused with `at_least` bytes of it here.
+fn paused_part_way(s: &Server, dir: &std::path::Path, name: &str, at_least: usize) -> Download {
+    let d = Download::start(Request { url: url(s, name), dir: dir.to_path_buf(), connections: 2, ..Default::default() });
+    let started = Instant::now();
+    while d.status().done < at_least as u64 {
+        assert!(started.elapsed() < Duration::from_secs(20), "no progress");
+        thread::sleep(Duration::from_millis(20));
+    }
+    d.pause();
+    assert_eq!(d.wait().phase, Phase::Paused);
+    d
+}
+
+/// A steady server whose file can be fetched in ranges.
+fn steady() -> Rules {
+    Rules { ranges: true, etag: Mutex::new(Some("\"v1\"".into())), rate: 4 * MB as u64, ..Default::default() }
+}
+
+/// What was fetched is gone while the state still speaks of it: it ended as complete, with zeros where that had been.
+#[test]
+fn an_unfinished_file_that_is_gone_or_cut_short_is_fetched_from_the_start() {
+    let s = serve(6 * MB, steady());
+    for (case, restarted) in [("gone", false), ("gone-restart", true), ("short", false), ("short-restart", true)] {
+        let dir = folder(&format!("part-{case}"));
+        let mut d = paused_part_way(&s, &dir, "g.bin", 2 * MB);
+        let target = dir.join("g.bin");
+        if case.starts_with("gone") {
+            std::fs::remove_file(part_of(&target)).unwrap();
+        } else {
+            std::fs::OpenOptions::new().write(true).open(part_of(&target)).unwrap().set_len(1000).unwrap();
+        }
+        if restarted {
+            d = Download::paused_from(&state_of(&target), Request::default()).unwrap();
+        }
+        d.resume();
+        assert_eq!(done_path(&d), target, "{case}: it keeps its name");
+        assert!(std::fs::read(&target).unwrap() == *s.body, "{case}: the whole file");
+        assert!(!part_of(&target).exists() && !state_of(&target).exists(), "{case}");
+    }
+}
+
+/// A server that gives each request (its head, and how many came before it) the whole answer it is told to.
+fn scripted(answer: impl Fn(&str, usize) -> Vec<u8> + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    let (asked, seen) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::new())));
+    let (answer, out) = (Arc::new(answer), seen.clone());
+    thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let (answer, asked, out) = (answer.clone(), asked.clone(), out.clone());
+            thread::spawn(move || {
+                let mut c = c;
+                let head: String = BufReader::new(c.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).map(|l| l + "\n").collect();
+                if head.is_empty() { return; }
+                let n = { let mut a = asked.lock().unwrap(); a.push(head.clone()); a.len() - 1 };
+                out.lock().unwrap().push(head.clone());
+                let _ = c.write_all(&answer(&head, n));
+            });
+        }
+    });
+    (at, seen)
+}
+
+fn plain(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut a = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    a.extend_from_slice(body);
+    a
+}
+
+/// A site that sends a signed-in user on to another page of its own: that request came without the cookie, and got the sign-in page.
+#[test]
+fn a_cookie_follows_a_redirect_on_its_own_site_and_to_no_other() {
+    let (other, there) = scripted(|_, _| plain("200 OK", "", b"elsewhere"));
+    let (at, here) = scripted(move |head, _| {
+        if head.starts_with("GET /away") { return plain("302 Found", &format!("Location: {other}/f.bin\r\n"), b""); }
+        if head.starts_with("GET /start") { return plain("302 Found", "Location: /f.bin\r\n", b""); }
+        if head.contains("sid=1") { plain("200 OK", "", b"the file") } else { plain("200 OK", "", b"please sign in") }
+    });
+    let get = |path: &str, name: &str| done_path(&Download::start(Request { url: format!("{at}{path}"), dir: folder(name), cookie: Some("sid=1".into()), ..Default::default() }));
+    assert_eq!(std::fs::read(get("/start", "cookie-same")).unwrap(), b"the file");
+    assert!(here.lock().unwrap().iter().all(|h| h.contains("sid=1")));
+    assert_eq!(std::fs::read(get("/away", "cookie-other")).unwrap(), b"elsewhere");
+    assert!(there.lock().unwrap().iter().all(|h| !h.contains("sid=1")), "another site never gets it");
+}
+
+/// It was asked again and again, for more than twenty seconds, as if the network were away.
+#[test]
+fn a_link_that_only_leads_in_a_circle_is_an_error_at_once() {
+    let (at, _) = scripted(|_, _| plain("302 Found", "Location: /round\r\n", b""));
+    let started = Instant::now();
+    let d = Download::start(Request { url: format!("{at}/round"), dir: folder("circle"), ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("too many redirects")), "{:?}", d.phase());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+#[test]
+fn an_empty_file_arrives_as_an_empty_file() {
+    let (at, _) = scripted(|head, _| match head.to_ascii_lowercase().contains("range:") {
+        true => plain("416 Range Not Satisfiable", "Content-Range: bytes */0\r\n", b""),
+        false => plain("200 OK", "", b""),
+    });
+    let p = done_path(&Download::start(Request { url: format!("{at}/none.txt"), dir: folder("empty"), ..Default::default() }));
+    assert_eq!((p.file_name().unwrap().to_str(), std::fs::metadata(&p).unwrap().len()), (Some("none.txt"), 0));
+    assert!(!part_of(&p).exists());
+}
+
+#[test]
+fn a_folder_deleted_while_paused_is_made_again() {
+    let s = serve(4 * MB, steady());
+    let dir = folder("folder-gone").join("in").join("here");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = paused_part_way(&s, &dir, "d.bin", MB);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    d.resume();
+    assert_eq!(done_path(&d), dir.join("d.bin"));
+    assert!(std::fs::read(dir.join("d.bin")).unwrap() == *s.body);
+}
+
+/// The range of `body` that `head` asks for, cut off after `send` bytes (a lost connection).
+fn ranged(head: &str, body: &[u8], etag: &str, send: usize) -> Vec<u8> {
+    let head = head.to_ascii_lowercase();
+    let range = head.lines().find_map(|l| l.strip_prefix("range: bytes=")).unwrap_or("0-");
+    let (from, to) = range.trim().split_once('-').unwrap();
+    let from: usize = from.parse().unwrap();
+    let to = to.parse::<usize>().map_or(body.len(), |t| t + 1).min(body.len());
+    let mut a = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", to - 1, body.len(), to - from).into_bytes();
+    a.extend_from_slice(&body[from..to.min(from + send)]);
+    a
+}
+
+/// The server answers and refuses in the middle of a download: "Reconnecting" was shown for ten minutes before the error was.
+#[test]
+fn a_refusal_in_the_middle_is_shown_soon_and_keeps_what_came() {
+    let file = Arc::new(body(8 * MB));
+    for (case, says) in [("403", "403"), ("410", "410"), ("200", "may have changed")] {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let (no, whole) = (refusing.clone(), file.clone());
+        let (at, _) = scripted(move |head, n| match case {
+            _ if n < 3 || !no.load(Ordering::SeqCst) => ranged(head, &whole, "\"v1\"", 512 * 1024),
+            "403" => plain("403 Forbidden", "", b""),
+            "410" => plain("410 Gone", "", b""),
+            _ => plain("200 OK", "", b"another file"),
+        });
+        let started = Instant::now();
+        let d = Download::start(Request { url: format!("{at}/f.bin"), dir: folder(&format!("refused-{case}")), connections: 2, ..Default::default() });
+        let st = d.wait();
+        assert!(matches!(st.phase, Phase::Failed(ref e) if e.contains(says)), "{case}: {:?}", st.phase);
+        assert!(started.elapsed() < Duration::from_secs(15), "{case}: {:?}", started.elapsed());
+        assert!(st.done >= 512 * 1024, "{case}: what came stays");
+        refusing.store(false, Ordering::SeqCst);
+        d.resume();
+        assert!(std::fs::read(done_path(&d)).unwrap() == *file, "{case}");
+    }
+}
+
+/// A link that leads to an address which works for some answers only, as sites do that sign their addresses.
+#[test]
+fn an_address_that_expired_is_asked_of_the_link_again() {
+    let file = Arc::new(body(8 * MB));
+    // (`uses`: how many answers an address gives before it expires)
+    let site = |uses: usize| {
+        let (whole, given, used) = (file.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let now = given.clone();
+        let (at, seen) = scripted(move |head, _| {
+            if head.starts_with("GET /link") {
+                used.store(0, Ordering::SeqCst);
+                let n = given.fetch_add(1, Ordering::SeqCst) + 1;
+                return plain("302 Found", &format!("Location: /f.bin?key={n}\r\n"), b"");
+            }
+            let good = head.contains(&format!("?key={} ", given.load(Ordering::SeqCst))) && used.fetch_add(1, Ordering::SeqCst) < uses;
+            if good { ranged(head, &whole, "\"v1\"", MB) } else { plain("403 Forbidden", "", b"") }
+        });
+        (at, now, seen)
+    };
+    // while it runs: each address is good for 1 MB or so, three answers of it
+    let (at, given, _) = site(3);
+    let d = Download::start(Request { url: format!("{at}/link"), dir: folder("expires-running"), connections: 1, ..Default::default() });
+    assert!(std::fs::read(done_path(&d)).unwrap() == *file);
+    assert!(given.load(Ordering::SeqCst) > 1);
+    // while it is paused
+    let (at, given, _) = site(1000);
+    let d = Download::paused(Request { url: format!("{at}/link"), dir: folder("expires-paused"), connections: 1, ..Default::default() });
+    d.set_limit(2 * MB as u32);
+    d.resume();
+    while d.status().done < MB as u64 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    d.pause();
+    let kept = d.wait().done;
+    given.fetch_add(1, Ordering::SeqCst);
+    d.set_limit(0);
+    d.resume();
+    assert!(std::fs::read(done_path(&d)).unwrap() == *file);
+    assert!(kept >= MB as u64);
+    // an address that never works is not asked for without end
+    let (at, _, seen) = site(0);
+    let d = Download::start(Request { url: format!("{at}/link"), dir: folder("expires-always"), connections: 1, ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("403")), "{:?}", d.phase());
+    assert!(seen.lock().unwrap().len() < 10);
+}
+
+/// Two that started at the same moment took the same free name: one file for both, and one of them wrong.
+#[test]
+fn downloads_that_start_together_never_share_a_file() {
+    let (at, _) = scripted(|head, _| {
+        let n: usize = head[5..].split(' ').next().unwrap().parse().unwrap();
+        plain("200 OK", "Content-Disposition: attachment; filename=\"same.bin\"\r\n", &vec![n as u8; 40_000 + n])
+    });
+    let dir = folder("together");
+    let all: Vec<_> = (0..200).map(|n| (n, Download::paused(Request { url: format!("{at}/{n}"), dir: dir.clone(), ..Default::default() }))).collect();
+    for group in all.chunks(20) {
+        group.iter().for_each(|(_, d)| d.resume());
+        group.iter().for_each(|(_, d)| { d.wait(); });
+    }
+    let mut paths: Vec<_> = all.iter().map(|(n, d)| {
+        let p = done_path(d);
+        assert!(std::fs::read(&p).unwrap() == vec![*n as u8; 40_000 + n], "{}", p.display());
+        p
+    }).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!((paths.len(), std::fs::read_dir(&dir).unwrap().count()), (200, 200));
+}
+
+#[test]
+fn whoever_keeps_the_list_hears_when_a_download_has_its_file() {
+    let s = serve(4 * MB, steady());
+    let d = Download::paused(Request { url: url(&s, "p.bin"), dir: folder("place"), ..Default::default() });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let of = d.clone();
+    d.on_place(move || tx.send((of.own_target(), of.status().done)).unwrap());
+    assert_eq!(d.own_target(), None);
+    d.resume();
+    let (target, done) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(target.is_some_and(|t| t.ends_with("p.bin")));
+    assert!(done < MB as u64, "at the start of it");
+    done_path(&d);
+}
+
+/// The session ended while the download was paused: the page that asks to sign in was saved as "s (1).bin", and called complete.
+#[test]
+fn a_page_in_the_place_of_a_file_that_was_started_is_not_saved_as_it() {
+    let (s, page) = (serve(6 * MB, steady()), serve(5000, Rules::default()));
+    let dir = folder("sign-in");
+    let kept = paused_part_way(&s, &dir, "s.bin", 2 * MB).status().done;
+    let target = dir.join("s.bin");
+    let state = std::fs::read_to_string(state_of(&target)).unwrap();
+    std::fs::write(state_of(&target), state.replace(&url(&s, "s.bin"), &url(&page, "s.bin"))).unwrap();
+    let d = Download::paused_from(&state_of(&target), Request::default()).unwrap();
+    d.resume();
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("sign in")), "{:?}", d.phase());
+    assert_eq!(d.status().done, kept, "nothing is lost");
+    assert!(part_of(&target).exists() && !target.exists() && !dir.join("s (1).bin").exists());
+    // signed in again: it goes on
+    std::fs::write(state_of(&target), state).unwrap();
+    let d = Download::paused_from(&state_of(&target), Request::default()).unwrap();
+    d.resume();
+    assert_eq!(done_path(&d), target);
+    assert!(std::fs::read(&target).unwrap() == *s.body);
+}
+
 #[test]
 fn a_download_without_ranges_leaves_no_unfinished_file_and_touches_no_other() {
     let s = serve(4 * MB, Rules { rate: 2 * MB as u64, ..Default::default() });
