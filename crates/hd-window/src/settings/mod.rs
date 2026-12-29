@@ -15,6 +15,7 @@ use crate::view::button;
 enum SettingAction {
     Heading(I), Switch(&'static str, bool), Edit(&'static str), Folder, Limits, Player,
     Register, Browser, Repository, Licence, TorrentLicence,
+    Own(&'static str), OtherWindow, Hours, Days, Proxy,
 }
 
 use SettingAction::*;
@@ -29,10 +30,19 @@ const ROWS: &[Row] = &[
     (Switch("hd-offer-clipboard", false), "Offer links from the clipboard", "Show a suggestion when you return to the window."),
     #[cfg(windows)]
     (Switch("hd-start-with-windows", false), "Start with Windows", "Start the engine in the background when you sign in."),
+    (Heading(I::Palette), "Appearance", ""),
+    (OtherWindow, "Downloads window", "This is the old window. The new one is part of rustyfiles, and it opens from now on when you switch."),
+    (Own("theme"), "Theme", "The old and the new downloads window share this look."),
+    (Own("accent"), "Accent color", ""),
+    (Own("background"), "Window background", ""),
     (Heading(I::Gauge), "Connections", ""),
     (Edit("split"), "Connections per file", "Use 1–16 connections per web download or 0 for automatic."),
     (Limits, "Speed and queue", "Set downloads at once, download and upload limits, and slow mode speeds."),
     (Switch("hd-slow-mode", false), "Slow mode", "Use the slower pair of limits. Press Ctrl+L to switch."),
+    (Switch("hd-slow-schedule-enabled", false), "Slow mode on a schedule", "Turn slow mode on and off by itself at the times below."),
+    (Hours, "Schedule times", ""),
+    (Days, "Schedule days", ""),
+    (Proxy, "Proxy", "How downloads reach the internet."),
     (Heading(I::Magnet), "Torrents", ""),
     (Switch("hd-ask-files", true), "Ask which files to download", "Show the file list before downloading. When off, use the suggested files."),
     (Edit("seed-ratio"), "Seeding ratio", "Stop sharing at this upload-to-download ratio. Use 0 for no ratio limit."),
@@ -66,6 +76,14 @@ const ROWS: &[Row] = &[
     (Licence, "hyperdownload licence", "MIT"),
     (TorrentLicence, "librqbit 9.1.0", "Torrent engine · Apache 2.0"),
 ];
+
+fn clock(minutes: u64) -> String { format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60) }
+
+fn minutes(text: &str) -> Option<u64> {
+    let (h, m) = text.trim().split_once([':', '.'])?;
+    let (h, m) = (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
 
 pub struct Settings {
     scroll: ScrollHandle,
@@ -117,6 +135,7 @@ impl Downloads {
         self.sort_open = false;
         self.more = None;
         self.page = page;
+        if page == Page::Settings { self.load_proxy(None, cx); }
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -165,6 +184,8 @@ impl Downloads {
         match action {
             Edit(key) => self.edit_setting(key, label, hint, window, cx),
             Limits => self.edit_limits(None, window, cx),
+            Hours => self.edit_hours(window, cx),
+            OtherWindow => self.switch_window(window, cx),
             Folder => self.choose_folder(window, cx),
             Register => self.register_handlers(cx),
             Browser => {
@@ -180,6 +201,44 @@ impl Downloads {
             TorrentLicence => cx.open_url("https://www.apache.org/licenses/LICENSE-2.0"),
             _ => {}
         }
+    }
+
+    /// From and to in minutes after midnight, and the days (Monday is bit 0).
+    fn schedule(&self) -> [u64; 3] {
+        [("start", 9 * 60), ("end", 23 * 60), ("days", 0x7f)].map(|(key, default)| {
+            let v = &self.state.options[format!("hd-slow-schedule-{key}").as_str()];
+            v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(default)
+        })
+    }
+
+    fn edit_hours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let [from, to, _] = self.schedule();
+        let question = crate::ask::Question {
+            title: "Slow mode times", ok: "Save", hint: "Hours and minutes, such as 09:00. The end may be on the next day.",
+            fields: vec![crate::ask::Field::new("From", clock(from)), crate::ask::Field::new("To", clock(to))], extra: None,
+        };
+        self.ask(question, window, cx, |v, texts, cx| {
+            let times: Vec<u64> = texts.iter().filter_map(|t| minutes(t)).collect();
+            let [from, to] = times[..] else { return Err("Enter times such as 09:00 and 23:30.") };
+            if from == to { return Err("The two times are the same."); }
+            v.run_change(move |client| client.rpc("aria2.changeGlobalOption", vec![json!({
+                "hd-slow-schedule-start": from.to_string(), "hd-slow-schedule-end": to.to_string() })]).map(|_| ()), cx);
+            Ok(())
+        });
+    }
+
+    fn day_choices(&self, focus: &FocusHandle, cx: &Context<Self>) -> Div {
+        let p = self.look.palette;
+        let days = self.schedule()[2];
+        let mut row = h_flex().flex_wrap().gap(space::XS);
+        for (i, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].into_iter().enumerate() {
+            let on = days >> i & 1 == 1;
+            row = row.child(button(("day", i), name, p).when(i == 0, |d| d.track_focus(focus))
+                .aria_selected(on).px(space::SM).h(rems(2.))
+                .when(on, |d| d.bg(p.selection).text_color(p.accent)).child(name)
+                .on_click(cx.listener(move |v, _, _, cx| v.save_setting("hd-slow-schedule-days", (days ^ 1 << i).to_string(), cx))));
+        }
+        row
     }
 
     fn player_choices(&self, index: usize, cx: &Context<Self>) -> Div {
@@ -243,6 +302,12 @@ impl Downloads {
                 value = format!("{} · {count}", self.speed_summary());
                 "Edit"
             }
+            Hours => {
+                let [from, to, _] = self.schedule();
+                value = format!("{} – {}", clock(from), clock(to));
+                "Edit"
+            }
+            OtherWindow => "Switch to the new window",
             Register => {
                 if self.settings.registered { description = "Registered. Choose hyperdownload in Windows Default apps.".into(); }
                 "Register"
@@ -266,6 +331,12 @@ impl Downloads {
             .border(BORDER).border_color(p.border).bg(p.card);
         if matches!(action, Player) {
             return card.flex_col().child(text).child(self.player_choices(index, cx));
+        }
+        match action {
+            Own(key) => return card.flex_col().child(text).child(self.look_choices(key, focus, cx)),
+            Days => return card.flex_col().child(text).child(self.day_choices(focus, cx)),
+            Proxy => return card.flex_col().child(text).child(self.proxy_choices(focus, cx)),
+            _ => {}
         }
         let control = if let Switch(key, default) = action {
             let on = options[key].as_str().map_or(default, |v| v == "true");
@@ -325,5 +396,15 @@ impl Downloads {
             .when(width >= 46. * self.look.rem, |d| d.child(self.section_links(cx)))
             .child(v_flex().flex_1().min_w_0().min_h_0().relative().child(rows)
                 .child(Scrollbar::vertical("settings-scroll", &self.settings.scroll, ScrollbarMode::Hover))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn times_are_read_as_they_are_shown() {
+        for n in [0, 9 * 60, 23 * 60 + 59] { assert_eq!(super::minutes(&super::clock(n)), Some(n)); }
+        assert_eq!(super::minutes("7.30"), Some(450));
+        for bad in ["", "24:00", "9", "10:60", "a:b", "-1:00"] { assert_eq!(super::minutes(bad), None); }
     }
 }

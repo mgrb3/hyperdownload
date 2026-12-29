@@ -150,7 +150,15 @@ impl Downloads {
             }
             Tab::Trackers => {
                 let Some(urls) = &pane.trackers else { return note("Loading trackers…", p) };
-                if urls.is_empty() { return note("No trackers listed for this torrent.", p); }
+                let gid = pane.gid.clone();
+                body = body.child(ty::CAPTION.apply(h_flex()).flex_wrap().gap(space::XS).pb(space::SM)
+                    .child(button("add-trackers", "Add trackers", p).h(rems(2.)).px(space::SM)
+                        .child(Icon::new(I::Plus).size(icon::SM)).child("Add trackers…")
+                        .on_click(cx.listener(|v, _, window, cx| v.add_trackers(window, cx))))
+                    .child(button("ask-again", "Ask the trackers for peers again", p).h(rems(2.)).px(space::SM)
+                        .child(Icon::new(I::RefreshCw).size(icon::SM)).child("Ask again")
+                        .on_click(cx.listener(move |v, _, _, cx| v.tracker_call("hd.reannounce", vec![serde_json::json!(gid)], cx)))));
+                if urls.is_empty() { return body.child(note("No trackers listed for this torrent.", p)); }
                 body = body.child(ty::CAPTION.apply(div()).text_color(p.secondary).child("Configured trackers"));
                 for (i, url) in urls.iter().enumerate() {
                     let scheme = url.split_once("://").map_or("", |(s, _)| s);

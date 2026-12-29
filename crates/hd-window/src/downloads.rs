@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +9,7 @@ use gpui::*;
 use rf_ui::dialog::{Colors, Dialog, Form};
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::scrollbar::ScrollbarMode;
-use rf_ui::v_flex;
+use rf_ui::{FluentBuilder as _, Icon, IconName as I, h_flex, v_flex};
 
 use crate::client::{Client, Places};
 use crate::launch::Page;
@@ -32,6 +34,19 @@ pub struct Downloads {
     pub seen: HashSet<String>,
     pub dragging: bool,
     pub look: Look,
+    /// The look chosen for the downloads windows themselves; empty without one.
+    pub own_look: serde_json::Value,
+    look_files: (PathBuf, String),
+    pub categories: crate::categories::Store,
+    /// The category the list shows, over `filter`.
+    pub category: Option<String>,
+    /// What `keep_places` wrote last.
+    pub placed: Vec<(Vec<String>, Option<String>)>,
+    pub finish: crate::finish::Finish,
+    pub finish_menu: Option<Point<Pixels>>,
+    pub proxy: crate::proxy::Proxy,
+    /// The download whose files are being moved to another folder.
+    pub moving: Option<String>,
     glass: crate::glass::Glass,
     glass_watch: Option<Task<()>>,
     pub logo: Arc<Image>,
@@ -77,28 +92,28 @@ impl Downloads {
         }).detach();
         cx.spawn_in(window, async move |this, cx| {
             loop {
+                if this.update_in(cx, |v, window, cx| v.look_again(window, cx)).is_err() { break; }
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let Ok((old, dark)) = this.update_in(cx, |v, _, cx| (v.look.clone(), rf_ui::theme::dark(cx.window_appearance()))) else { break };
-                let (file, theme) = (crate::look::path(&dir), fallback.clone());
-                let next = cx.background_spawn(async move { Look::read(&file, &theme, dark, Some(&old)) }).await;
-                if this.update_in(cx, |v, window, cx| {
-                    if v.look != next {
-                        next.install(cx);
-                        v.look = next;
-                        v.follow_glass(window, cx);
-                        v.list.remeasure();
-                        window.refresh();
-                        cx.notify();
-                    }
-                }).is_err() { break; }
             }
         }).detach();
+        // (the files are on their way: closing now would leave them half moved)
+        let me = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| me.update(cx, |v, cx| {
+            if v.moving.is_some() {
+                v.error = Some("Files are being moved. Close the window when that is done.".into());
+                cx.notify();
+            }
+            v.moving.is_none()
+        }).unwrap_or(true));
 
         Self::intake(places.data.clone(), window, cx);
         let mut view = Self {
             page: Page::Downloads, settings: crate::settings::Settings::new(window, cx),
             placement, wide_detail, pane: None, history: Default::default(),
             sheet: None, incoming: vec![], offer_clipboard: false, banner: None, seen: HashSet::new(), dragging: false,
+            own_look: crate::own_look::read(&places.data), look_files: (dir, fallback),
+            categories: Default::default(), category: None, placed: Vec::new(), finish: Default::default(), finish_menu: None,
+            proxy: Default::default(), moving: None,
             places, client: None, look, glass: crate::glass::Glass::new(window), glass_watch: None, focus, search,
             logo: Arc::new(Image::from_bytes(ImageFormat::PNG, include_bytes!("../../../assets/hyperdownload-256.png").to_vec())),
             state: Snapshot::default(), offline: None, error: None, busy: false, revision: 0, dialog: None,
@@ -130,6 +145,32 @@ impl Downloads {
             }
         }).detach();
         view
+    }
+
+    /// Reads the look and the categories: rustyfiles, or its downloads page, may have changed them.
+    pub fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (old, places) = (self.look.clone(), self.places.clone());
+        let dark = rf_ui::theme::dark(cx.window_appearance());
+        let (dir, theme) = self.look_files.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (own, next, categories) = cx.background_spawn(async move {
+                let own = crate::own_look::read(&places.data);
+                let next = Look::read(&crate::look::path(&dir), &own, &theme, dark, Some(&old));
+                (own, next, crate::categories::Store::read(&places))
+            }).await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                if let Some(store) = categories { v.take_categories(store, cx); }
+                if v.own_look != own { v.own_look = own; cx.notify(); }
+                if v.look != next {
+                    next.install(cx);
+                    v.look = next;
+                    v.follow_glass(window, cx);
+                    v.list.remeasure();
+                    window.refresh();
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     /// HyperGlass goes on and off with the look's material, and the window's background follows what the glass is doing.
@@ -202,6 +243,8 @@ impl Downloads {
         self.selected.clear();
         self.cursor = None;
         self.dialog = None;
+        self.finish.hold();
+        self.finish_menu = None;
         self.state = Snapshot::default();
         self.rebuild(true, cx);
     }
@@ -213,11 +256,11 @@ impl Downloads {
             let layout_changed = moved || self.state.rows.len() != state.rows.len() ||
                 self.state.rows.iter().zip(&state.rows).any(|(a, b)| a.gid != b.gid || a.state != b.state || a.choice != b.choice);
             self.state = state;
-            if let Some((gid, _)) = &self.more && !self.state.rows.iter().any(|r| &r.gid == gid && crate::limits::can_limit(r)) {
+            if let Some((gid, _)) = &self.more && !self.state.rows.iter().any(|r| &r.gid == gid) {
                 self.more = None;
             }
             if layout_changed || self.sort() != Sort::Default || !self.search.read(cx).value().is_empty()
-                || self.filter != Filter::All {
+                || self.filter != Filter::All || self.category.is_some() {
                 self.rebuild(false, cx);
                 if moved && let Some(i) = self.position(&self.cursor) { self.list.scroll_to_reveal_item(i); }
             } else {
@@ -225,6 +268,8 @@ impl Downloads {
             }
         }
         if self.page == Page::Downloads { self.refresh_detail(cx); }
+        self.follow_finish(cx);
+        self.keep_places(cx);
     }
 
     pub fn sort(&self) -> Sort {
@@ -239,13 +284,17 @@ impl Downloads {
 
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.category = None;
         self.sort_open = false;
         self.rebuild(true, cx);
     }
 
-    fn rebuild(&mut self, reset: bool, cx: &mut Context<Self>) {
+    pub fn rebuild(&mut self, reset: bool, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
-        let indices = self.state.visible(self.filter, query.as_str(), self.sort());
+        let mut indices = self.state.visible(self.filter, query.as_str(), self.sort());
+        if let Some(id) = &self.category {
+            indices.retain(|i| self.categories.of(&self.state.rows[*i]).is_some_and(|c| &c.id == id));
+        }
         if reset || indices.len() != self.visible.len() {
             let top = self.list.logical_scroll_top();
             self.list.reset(indices.len());
@@ -340,6 +389,9 @@ impl Downloads {
         let form = Confirmation {
             focus: cx.focus_handle().tab_stop(true), owner: cx.weak_entity(), subject, explanation,
             jobs: rows.iter().map(|r| (r.remove(), r.gid.clone())).collect(),
+            files: rows.iter().filter(|r| r.torrent || r.state == Filter::Finished && !r.deleted)
+                .map(|r| (r.gid.clone(), r.file.clone().filter(|_| !r.torrent))).collect(),
+            delete: Rc::new(Cell::new(false)),
         };
         let owner = cx.weak_entity();
         self.dialog = Some(Dialog::open(form, "Remove from list?", "Cancel", "Remove", ScrollbarMode::Hover,
@@ -389,6 +441,7 @@ impl Downloads {
             self.search.update(cx, |s, cx| { s.focus(window, cx); s.select_all(window, cx); });
         } else if k.key == "escape" {
             if self.sort_open { self.sort_open = false; }
+            else if self.finish_menu.take().is_some() {}
             else if self.pane.is_some() { self.close_detail(window, cx); }
             else if !self.search.read(cx).value().is_empty() {
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -493,12 +546,38 @@ impl Downloads {
 
 pub enum Remove { One(String), Selection, Finished }
 
+/// Puts a file into the Recycle Bin. On a drive without one Windows asks before it deletes for good.
+#[cfg(windows)]
+fn recycle(file: &Path) -> std::result::Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows::core::PCWSTR;
+    if file.symlink_metadata().is_err() { return Ok(()); }
+    // (a list of names, closed by an empty one)
+    let from: Vec<u16> = file.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && !op.fAnyOperationsAborted.as_bool() { Ok(()) } else { Err(format!("Could not delete {}.", file.display())) }
+}
+
+#[cfg(not(windows))]
+fn recycle(file: &Path) -> std::result::Result<(), String> {
+    std::fs::remove_file(file).map_err(|e| format!("Could not delete {}. {e}", file.display()))
+}
+
 struct Confirmation {
     focus: FocusHandle,
     owner: WeakEntity<Downloads>,
     subject: String,
     explanation: String,
     jobs: Jobs,
+    /// Those whose files can go too: a torrent (the engine deletes its files), or a finished web download's file.
+    files: HashMap<String, Option<PathBuf>>,
+    delete: Rc<Cell<bool>>,
 }
 
 impl Focusable for Confirmation {
@@ -510,7 +589,17 @@ impl Form for Confirmation {
         let p = self.owner.upgrade().expect("the dialog belongs to the window").read(cx).look.palette;
         let body = v_flex().gap(rf_ui::tokens::space::SM)
             .child(div().id("subject").track_focus(&self.focus).child(self.subject.clone()))
-            .child(div().text_color(p.secondary).child(self.explanation.clone()));
+            .child(div().text_color(p.secondary).child(if self.delete.get() {
+                "Web downloads go to the Recycle Bin. The files of torrents are deleted for good.".to_owned()
+            } else { self.explanation.clone() }))
+            .when(!self.files.is_empty(), |d| {
+                let delete = self.delete.clone();
+                d.child(h_flex().child(crate::view::button("delete-files", "Also delete the files", p).h(gpui::rems(2.)).px(rf_ui::tokens::space::XS)
+                    .when(delete.get(), |d| d.text_color(p.danger))
+                    .child(Icon::new(if delete.get() { I::SquareCheck } else { I::Square }).size(rf_ui::tokens::icon::MD))
+                    .child("Also delete the files")
+                    .on_click(move |_, window, _| { delete.set(!delete.get()); window.refresh(); })))
+            });
         (body, Colors {
             card: p.card, text: p.text, border: p.border, danger: p.danger,
             normal: [p.card, p.card.blend(p.hover), p.card.blend(p.pressed)],
@@ -523,6 +612,19 @@ impl Form for Confirmation {
     }
 
     fn submit(&self, cx: &mut App) -> std::result::Result<(), &'static str> {
-        self.owner.update(cx, |v, cx| v.change(self.jobs.clone(), cx)).map_err(|_| "The window closed.")
+        let jobs = self.jobs.clone();
+        let files = if self.delete.get() { self.files.clone() } else { HashMap::new() };
+        self.owner.update(cx, |v, cx| v.run_change(move |client| {
+            for (method, gid) in jobs {
+                let method = match files.get(&gid) {
+                    Some(None) => "hd.removeWithFiles",
+                    // (a file that cannot go keeps its row)
+                    Some(Some(file)) => { recycle(file)?; method }
+                    None => method,
+                };
+                client.change(vec![(method, gid)])?;
+            }
+            Ok(())
+        }, cx)).map_err(|_| "The window closed.")
     }
 }

@@ -12,7 +12,7 @@ use crate::downloads::Downloads;
 use crate::tree::Tree;
 use model::{Connections, Peer, Peers, Tab};
 
-pub use model::History;
+pub use model::{History, link};
 
 pub struct Pane {
     gid: String,
@@ -137,6 +137,60 @@ impl Downloads {
                 cx.notify();
             });
         }));
+    }
+
+    /// Before the other files of the torrent, or in turn with them again.
+    fn prefer_file(&mut self, node: usize, cx: &mut Context<Self>) {
+        let (Some(p), Some(client)) = (&self.pane, self.client.clone()) else { return };
+        let Some(file) = p.tree.as_ref().and_then(|t| t.file(node)) else { return };
+        let (gid, focus, pairs) = (p.gid.clone(), p.focus.clone(), json!([[file.index, if file.high { 1 } else { 2 }]]));
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { client.rpc("hd.setFilePriorities", vec![json!(gid), pairs]) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(p) = &mut v.pane && p.focus == focus {
+                    p.message = result.err();
+                    p.loading = None;
+                    v.fetch_tab(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn add_trackers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gid) = self.pane.as_ref().map(|p| p.gid.clone()) else { return };
+        let question = crate::ask::Question {
+            title: "Add trackers", ok: "Add", fields: vec![crate::ask::Field::new("Trackers", "")], extra: None,
+            hint: "One or more tracker addresses (http, https or udp), separated by spaces.",
+        };
+        self.ask(question, window, cx, move |v, texts, cx| {
+            let urls: Vec<String> = texts.iter().flat_map(|t| t.split([' ', ',', '\n', '\t'])).filter(|u| !u.is_empty()).map(str::to_owned).collect();
+            if urls.is_empty() || !urls.iter().all(|u| ["http://", "https://", "udp://"].iter().any(|s| u.starts_with(s))) {
+                return Err("Enter addresses that start with http, https or udp.");
+            }
+            v.tracker_call("hd.addTrackers", vec![json!(gid), json!(urls)], cx);
+            Ok(())
+        });
+    }
+
+    fn tracker_call(&mut self, method: &'static str, args: Vec<serde_json::Value>, cx: &mut Context<Self>) {
+        let (Some(p), Some(client)) = (&self.pane, self.client.clone()) else { return };
+        let focus = p.focus.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { client.rpc_for(method, args, 20) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(p) = &mut v.pane && p.focus == focus {
+                    p.message = Some(match result {
+                        Ok(r) if method == "hd.addTrackers" => format!("{} added", r["added"].as_u64().unwrap_or_default()),
+                        Ok(_) => "The trackers were asked again".into(),
+                        Err(e) => e,
+                    });
+                    p.trackers = None;
+                    v.fetch_tab(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn apply_files(&mut self, cx: &mut Context<Self>) {

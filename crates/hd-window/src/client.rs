@@ -117,11 +117,15 @@ impl Client {
         self.rpc(method, gid.into_iter().map(|g| json!(g)).collect())
     }
 
-    pub fn rpc(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
+    pub fn rpc(&self, method: &str, args: Vec<Value>) -> Result<Value, String> { self.rpc_for(method, args, 5) }
+
+    /// A call that may take longer: the engine answers when its work is done.
+    pub fn rpc_for(&self, method: &str, args: Vec<Value>, seconds: u64) -> Result<Value, String> {
         let mut params = vec![json!(format!("token:{}", self.endpoint.token))];
         params.extend(args);
         let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
         let body = self.agent.post(&format!("http://127.0.0.1:{}/jsonrpc", self.endpoint.port))
+            .config().timeout_global(Some(Duration::from_secs(seconds))).build()
             .header("Content-Type", "application/json").send(request.to_string())
             .map_err(|e| format!("Could not reach the engine. {e}"))?
             .into_body().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())?;
@@ -135,7 +139,13 @@ impl Client {
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         let mut state = Snapshot::parse(&self.call("hd.state", None)?)?;
         state.browser = browser_status(&self.extension);
+        let moved = self.extension.parent().map(crate::mover::moved).unwrap_or_default();
         for row in &mut state.rows {
+            // (an id can come back for another download: only when the file is not where it was, and is there)
+            if !row.torrent && row.state == Filter::Finished && let Some(place) = moved[&row.gid].as_str().map(PathBuf::from)
+                && row.file.as_ref().is_some_and(|f| f.file_name() == place.file_name() && !f.exists()) && place.is_file() {
+                row.place(place);
+            }
             if row.state == Filter::Finished && let Some(file) = &row.file {
                 match file.metadata() {
                     Ok(m) if row.total == 0 => row.total = m.len(),

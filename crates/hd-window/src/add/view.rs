@@ -273,6 +273,25 @@ impl Render for Sheet {
             None if self.checking_disk => "Checking space…".into(),
             None => "Free space unavailable".into(),
         };
+        let categories = v.categories.list.clone();
+        let mut categories_row = h_flex().flex_wrap().gap(space::XXS);
+        for (i, c) in categories.iter().enumerate() {
+            let on = self.category.as_ref() == Some(&c.id);
+            let (id, own) = (c.id.clone(), c.folder.clone());
+            let tip = own.as_ref().map_or_else(|| c.name.clone(), |f| format!("{} · {}", c.name, f.display()));
+            categories_row = categories_row.child(button(("category", i), tip, p).aria_selected(on).px(space::XS).h(rems(1.75))
+                .when(on, |d| d.bg(p.selection).text_color(p.accent))
+                .child(crate::categories::dot(c.color)).child(ty::CAPTION.apply(div()).child(c.name.clone()))
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    s.category = (!on).then(|| id.clone());
+                    // (the folder of the category shows in "Save to", where it can still be changed)
+                    if !on && s.existing.is_none() && let Some(folder) = &own {
+                        s.folder.update(cx, |field, cx| field.set_value(folder.to_string_lossy().into_owned(), window, cx));
+                        s.rescan(cx);
+                    }
+                    cx.notify();
+                })));
+        }
         let directory = self.folder.read(cx).value();
         let absolute = std::path::Path::new(directory.as_str()).is_absolute();
         fields = fields.child(v_flex().flex_none().gap(space::XS).border_t(BORDER).border_color(p.divider).pt(space::SM)
@@ -290,7 +309,8 @@ impl Render for Sheet {
                 .child(h_flex().child(button("kind", "Use subfolders by file type", p).h(rems(2.)).aria_selected(self.by_kind)
                     .child(Icon::new(if self.by_kind { I::SquareCheck } else { I::Square }).size(icon::MD))
                     .child("Group by file type")
-                    .on_click(cx.listener(|s, _, _, cx| { s.by_kind ^= true; cx.notify(); }))))));
+                    .on_click(cx.listener(|s, _, _, cx| { s.by_kind ^= true; cx.notify(); })))))
+            .when(!categories.is_empty(), |d| d.child(ty::LABEL.apply(div()).child("Category")).child(categories_row)));
         let mut when = h_flex().flex_wrap().gap(space::XS);
         for start in [Start::Now, Start::Queue, Start::Paused] {
             let word = start.label();

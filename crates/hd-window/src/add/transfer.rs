@@ -75,14 +75,16 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn send(self, client: &Client) -> Result<(), String> {
+    /// The new download's id.
+    pub fn send(self, client: &Client) -> Result<Option<String>, String> {
         if self.existing {
             client.rpc("hd.choose", vec![json!(self.gid), json!(self.files), json!(owner())])?;
+            Ok(self.gid)
         } else if let Some(gid) = self.gid {
             client.rpc("hd.acceptPreview", vec![json!(gid), json!(self.files), self.options])?;
+            Ok(Some(gid))
         } else {
-            client.rpc("aria2.addUri", vec![json!([self.line.source]), self.options])?;
+            Ok(client.rpc("aria2.addUri", vec![json!([self.line.source]), self.options])?.as_str().map(str::to_owned))
         }
-        Ok(())
     }
 }

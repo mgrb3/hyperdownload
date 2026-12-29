@@ -90,6 +90,15 @@ impl Downloads {
         if let Some(f) = file {
             bottom = bottom.child(div().flex_1().child(meter(fraction, p)))
                 .child(format!("{:.0}%", fraction * 100.));
+            if n.check() == Check::All && fraction < 1. {
+                bottom = bottom.child(button("prefer", if f.high { "Download it in turn with the others" } else { "Download it before the others" }, p)
+                    .tab_stop(false).h(rems(1.625)).px(space::XS).when(f.high, |d| d.text_color(p.accent))
+                    .child(if f.high { "First ✓" } else { "First" })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        v.prefer_file(i, cx);
+                    })));
+            }
             if let Some((label, ..)) = playback(f, main) {
                 bottom = bottom.child(button("play", format!("{label} · Enter"), p).tab_stop(false)
                     .h(rems(1.625)).px(space::XS).text_color(p.accent).child(label)

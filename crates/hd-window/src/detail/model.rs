@@ -60,11 +60,13 @@ impl History {
     pub fn record(&mut self, rows: &[Row], now: Instant) {
         let second = now.duration_since(*self.origin.get_or_insert(now)).as_secs();
         self.samples.retain(|_, s| s.back().is_some_and(|(t, _)| second - t < 60));
-        for row in rows.iter().filter(|r| r.speed > 0) {
-            let series = self.samples.entry(row.gid.clone()).or_default();
+        // (no download has an empty id: the sum of all is kept under it)
+        let sum = rows.iter().map(|r| r.speed).sum();
+        for (gid, speed) in rows.iter().map(|r| (r.gid.as_str(), r.speed)).chain([("", sum)]).filter(|(_, speed)| *speed > 0) {
+            let series = self.samples.entry(gid.to_owned()).or_default();
             while series.front().is_some_and(|(t, _)| second - t >= 60) { series.pop_front(); }
             if series.back().is_some_and(|(t, _)| *t == second) { series.pop_back(); }
-            series.push_back((second, row.speed));
+            series.push_back((second, speed));
         }
     }
 
