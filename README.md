@@ -43,7 +43,7 @@ hyperdownload is an add-on: it comes through rustyfiles and needs it.
   `aria2.changeGlobalOption`. A torrent that is seeding answers `aria2.tellStatus` as `"active"` with everything downloaded and
   `"hdSeeding": true` (and `"seeder": "true"`, `"uploadLength"`); once its limit is reached, or when you pause or remove it, it is
   `"complete"`. A torrent stopped by its limit stays stopped after a restart until you start it again. Uploaded bytes and seeding
-  time are saved in `seeding.json`, so `seed-ratio` and `seed-time` continue across restarts.
+  time are saved (`uploaded.json`, `seeding.json`), so `seed-ratio` and `seed-time` continue across restarts.
 - **Watch** plays a torrent video in hyperdownload while it downloads. Older add-ons use DirectLook.
 
 ## The browser extension (Chrome and Edge)
