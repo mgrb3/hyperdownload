@@ -268,7 +268,7 @@ impl Sheet {
             cx.spawn_in(window, async move |this, cx| {
                 let c = client.clone();
                 let result = cx.background_spawn(async move {
-                    if line.kind == Kind::Http { return Ok(Update::Size(transfer::length(&line.source))); }
+                    if line.kind == Kind::Http { return Ok(Update::Size(transfer::length(&c, &line.source))); }
                     let Some(gid) = gid else { return transfer::begin(&c, &line).map(Update::Preview) };
                     if renew {
                         if existing { transfer::claim(&c, &gid, false)?; }

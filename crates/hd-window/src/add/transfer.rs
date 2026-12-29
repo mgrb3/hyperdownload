@@ -9,14 +9,19 @@ use crate::tree::Tree;
 
 const LIMIT: u64 = 64 << 20;
 
-fn web() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12)))
+/// (Windows' own proxy only where the user left it at that: "none", or one of their own, is no reason to ask through Windows')
+fn web(client: &Client) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12)));
+    if client.rpc("hd.getProxy", vec![]).is_ok_and(|p| p["mode"] != "system") {
+        config = config.proxy(None);
+    }
+    config
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build().into()
 }
 
-pub fn length(url: &str) -> Option<u64> {
-    let response = web().head(url).call().ok()?;
+pub fn length(client: &Client, url: &str) -> Option<u64> {
+    let response = web(client).head(url).call().ok()?;
     response.headers().get("Content-Length")?.to_str().ok()?.parse().ok()
 }
 
@@ -31,7 +36,7 @@ pub fn begin(client: &Client, line: &Line) -> Result<String, String> {
                 .map_err(|e| format!("Cannot open the torrent. {e}"))?;
             data
         } else {
-            web().get(line.source.as_str()).call().and_then(|r|
+            web(client).get(line.source.as_str()).call().and_then(|r|
                 r.into_body().with_config().limit(LIMIT).read_to_vec())
                 .map_err(|e| format!("Cannot fetch the torrent. {e}"))?
         };
