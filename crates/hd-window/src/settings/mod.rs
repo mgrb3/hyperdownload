@@ -31,7 +31,7 @@ const ROWS: &[Row] = &[
     #[cfg(windows)]
     (Switch("hd-start-with-windows", false), "Start with Windows", "Start the engine in the background when you sign in."),
     (Heading(I::Palette), "Appearance", ""),
-    (OtherWindow, "Downloads window", "This is the old window. The new one is part of rustyfiles, and it opens from now on when you switch."),
+    (OtherWindow, "Downloads window", "The old window is this one. The new one is part of rustyfiles: choose it and it opens right away."),
     (Own("theme"), "Theme", "The old and the new downloads window share this look."),
     (Own("accent"), "Accent color", ""),
     (Own("background"), "Window background", ""),
@@ -185,7 +185,6 @@ impl Downloads {
             Edit(key) => self.edit_setting(key, label, hint, window, cx),
             Limits => self.edit_limits(None, window, cx),
             Hours => self.edit_hours(window, cx),
-            OtherWindow => self.switch_window(window, cx),
             Folder => self.choose_folder(window, cx),
             Register => self.register_handlers(cx),
             Browser => {
@@ -307,7 +306,6 @@ impl Downloads {
                 value = format!("{} – {}", clock(from), clock(to));
                 "Edit"
             }
-            OtherWindow => "Switch to the new window",
             Register => {
                 if self.settings.registered { description = "Registered. Choose hyperdownload in Windows Default apps.".into(); }
                 "Register"
@@ -333,6 +331,7 @@ impl Downloads {
             return card.flex_col().child(text).child(self.player_choices(index, cx));
         }
         match action {
+            OtherWindow => return card.flex_col().child(text).child(self.window_choices(focus, cx)),
             Own(key) => return card.flex_col().child(text).child(self.look_choices(key, focus, cx)),
             Days => return card.flex_col().child(text).child(self.day_choices(focus, cx)),
             Proxy => return card.flex_col().child(text).child(self.proxy_choices(focus, cx)),

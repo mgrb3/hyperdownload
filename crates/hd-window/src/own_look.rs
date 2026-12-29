@@ -129,6 +129,15 @@ impl Downloads {
         row
     }
 
+    /// Which of the two windows is used. This one shows only while it is the chosen one.
+    pub fn window_choices(&self, focus: &FocusHandle, cx: &Context<Self>) -> Div {
+        let p = self.look.palette;
+        let one = |id, name: &'static str, on: bool| button(id, name, p).aria_selected(on).px(space::SM).h(rems(2.))
+            .when(on, |d| d.bg(p.selection).text_color(p.accent).child(Icon::new(I::Check).size(icon::SM))).child(name);
+        h_flex().gap(space::XS).child(one("old-window", "Old", true))
+            .child(one("new-window", "New", false).track_focus(focus).on_click(cx.listener(|v, _, window, cx| v.switch_window(window, cx))))
+    }
+
     /// rustyfiles' downloads page is the window from now on: it opens, and this one closes.
     pub fn switch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.moving.is_some() {
