@@ -192,3 +192,34 @@ async fn the_seeding_time_goes_on_after_a_restart() {
     assert!(seeding.is_seeding(&engine.view(id, false).unwrap()), "a fresh turn");
     engine.shutdown().await;
 }
+
+/// Another file chosen after the limit ended the seeding: when that one is there too, the seeding begins anew instead of ending at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_files_chosen_after_the_limit_begin_a_new_turn() {
+    let _g = engine_lock().await;
+    let sw = Swarm::start(&[MIB, MIB]).await;
+    let data = tempfile::tempdir().unwrap();
+    let engine = disk_engine(data.path()).await;
+    let options = AddTorrentOptions { initial_peers: Some(vec![sw.seeder_addr]), disable_trackers: true, overwrite: true, only_files: Some(vec![0]), ..Default::default() };
+    let h = engine.session.add_torrent(AddTorrent::from_bytes(sw.torrent_bytes.clone()), Some(options)).await.unwrap().into_handle().unwrap();
+    let id = h.id();
+    assert!(wait_for(60, || engine.view(id, false).is_some_and(|v| v.finished && v.state == "live")).await, "the first file is there");
+    let hash = engine.view(id, false).unwrap().info_hash;
+
+    let seeding = Seeding::new(engine.clone(), data.path());
+    seeding.set_defaults(Overrides { ratio: Some(0.0), time_minutes: Some(0.01) });
+    seeding.tick().await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    seeding.tick().await;
+    assert!(seeding.has_ended(&hash));
+    let kept = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(data.path().join("seeding.json")).unwrap()).unwrap();
+    assert!(kept()["seeded_secs"][&hash].as_f64().unwrap() > 0.5);
+
+    engine.select_files(id, &[0, 1], true).await.unwrap();
+    assert!(wait_for(20, || engine.view(id, false).is_some_and(|v| !v.finished)).await);
+    seeding.tick().await;
+    assert!(!seeding.has_ended(&hash));
+    assert!(kept()["seeded_secs"][&hash].is_null(), "the time of the turn before does not count");
+    assert!(kept()["turns"][&hash].is_u64(), "nor what it had uploaded");
+    engine.shutdown().await;
+}

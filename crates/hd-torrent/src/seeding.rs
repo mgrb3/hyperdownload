@@ -285,6 +285,8 @@ impl Seeding {
                     st.seeding_at.remove(hash);
                     if !v.finished && st.saved.stopped.remove(hash) {
                         // downloading again (more files chosen): a new turn when it is finished
+                        st.saved.seeded_secs.remove(hash);
+                        st.saved.turns.insert(hash.clone(), v.uploaded);
                         self.save(&mut st);
                     }
                 }
