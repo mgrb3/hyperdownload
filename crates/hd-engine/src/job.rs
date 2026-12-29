@@ -657,6 +657,7 @@ pub fn take_over_state(target: &Path, kept: &Path) {
 /// A name in `dir` that is free, and its unfinished file, made for this download alone. (Two that started at once saw the same name
 /// free, wrote into one file, and both said they were complete.)
 fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+    let since = Instant::now();
     loop {
         let target = names::free_path(dir, name, |p| p.exists() || part_of(p).exists());
         match OpenOptions::new().create_new(true).write(true).open(part_of(&target)) {
@@ -667,6 +668,10 @@ fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::E
             }
             Ok(file) => return Ok((target, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // (Windows also refuses a name whose file is just being renamed or removed: it is free, or taken, a moment later)
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && since.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => return Err((target, e)),
         }
     }
@@ -2189,5 +2194,49 @@ mod sparse_tests {
         assert!(f.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0);
         drop(f);
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod claim_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Windows refuses a name whose file is being removed while somebody still has it open. When that happens between the look for a free
+    /// name and the claim, it is over in a moment, and no reason for a download to fail.
+    #[test]
+    fn a_name_that_is_just_being_released_does_not_end_a_download() {
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let dir = std::env::temp_dir().join(format!("hd-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = part_of(&dir.join("f.bin"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let other = thread::spawn({
+            let (part, stop) = (part.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok(going) = OpenOptions::new().create_new(true).write(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&part) else { continue };
+                    let reader = File::open(&part);
+                    drop(going);
+                    drop(reader);
+                }
+            }
+        });
+        let since = Instant::now();
+        let mut refused = Vec::new();
+        while since.elapsed() < Duration::from_secs(1) {
+            match claim(&dir, "f.bin") {
+                Ok((target, file)) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(part_of(&target));
+                }
+                Err((_, e)) => refused.push(e),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        other.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused.is_empty(), "{} refused, the first: {}", refused.len(), refused[0]);
     }
 }
