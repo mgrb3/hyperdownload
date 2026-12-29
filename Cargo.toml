@@ -5,15 +5,17 @@ members = ["crates/hd-engine", "crates/hd-torrent", "crates/hyperdownload", "cra
 [workspace.package]
 version = "0.3.1"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
 hd-engine = { path = "crates/hd-engine" }
 hd-torrent = { path = "crates/hd-torrent" }
+# win-system-proxy: Windows' own proxy setting is used when no proxy is set in the environment (issue 34); calls to this PC say .proxy(None)
 # no gzip: a download is asked for in byte ranges, and a compressed answer would break them
 # (from 3.6.1 on, http:// goes to a proxy as a plain request)
-ureq = { version = "3.6.1", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy", "win-system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

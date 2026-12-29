@@ -9,7 +9,7 @@ use hd_torrent::engine::{Engine, EngineConfig, StorageMode};
 use support::*;
 
 async fn disk_engine(data: &std::path::Path) -> Arc<Engine> {
-    let cfg = EngineConfig { data_dir: data.to_path_buf(), default_download_dir: data.join("downloads"), storage: StorageMode::Disk, listen_port: 0 };
+    let cfg = EngineConfig { data_dir: data.to_path_buf(), default_download_dir: data.join("downloads"), storage: StorageMode::Disk, listen_port: 0, ..Default::default() };
     Engine::start(cfg, Arc::new(|_| {})).await.expect("engine start")
 }
 

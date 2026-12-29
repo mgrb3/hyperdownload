@@ -304,6 +304,8 @@ async function runPopup() {
   results.push(checkLocales());
   results.push(await run("Korean locale marks taken downloads", { holdDelay: 1, item: big, locale: "ko" }, { state: "cancelled", said: "hyperdownload로 받음", taken: true }));
   results.push(await run("Korean locale formats browser fallback reasons", { holdDelay: 1, item: small, locale: "ko" }, { state: "in_progress", said: "브라우저에 맡김: 작은 파일", taken: false }));
+  results.push(await run("Simplified Chinese locale marks taken downloads", { holdDelay: 1, item: big, locale: "zh_CN" }, { state: "cancelled", said: "已接管", taken: true }));
+  results.push(await run("Simplified Chinese locale formats browser fallback reasons", { holdDelay: 1, item: small, locale: "zh_CN" }, { state: "in_progress", said: "浏览器下载：文件较小", taken: false }));
   let failed = results.filter((r) => !r).length;
   // issue 9: a taken file says OK on the badge, one hyperdownload refused says !
   const badged = BADGES.has("OK") && BADGES.has("!");

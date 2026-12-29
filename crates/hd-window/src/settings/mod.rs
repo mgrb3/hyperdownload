@@ -48,6 +48,10 @@ const ROWS: &[Row] = &[
     (Edit("seed-ratio"), "Seeding ratio", "Stop sharing at this upload-to-download ratio. Use 0 for no ratio limit."),
     (Edit("seed-time"), "Seeding time", "Minutes after completion. Leave blank for no time limit or enter 0 to stop immediately."),
     (Edit("listen-port"), "Listen port", "Use a port from 1 to 65535. Changes take effect when the engine restarts."),
+    (Switch("enable-dht", true), "DHT", "Find peers without a tracker. Starts only when a torrent is active. Changes take effect when the engine restarts."),
+    (Switch("bt-enable-lpd", true), "Local peer discovery", "Find peers on your local network. Changes take effect when the engine restarts."),
+    (Switch("hd-bt-listen", true), "Incoming connections", "Accept incoming peer connections on the listen port. Changes take effect when the engine restarts."),
+    (Switch("hd-enable-upnp", true), "UPnP port forwarding", "Ask your router to forward the listen port. Changes take effect when the engine restarts."),
     #[cfg(windows)]
     (Register, "Open .torrent files and magnet links", "Register hyperdownload with Windows. Existing default apps stay in place."),
     (Heading(I::FileVideoCamera), "Watching", ""),

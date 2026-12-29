@@ -69,6 +69,12 @@ impl Downloads {
             grid = grid.child(h_flex().gap(space::SM).children(pair.iter().map(|(k, v)| field(*k, v.clone(), p))));
         }
         let mut actions = ty::CAPTION.apply(h_flex()).flex_wrap().gap(space::XS);
+        if row.state == Filter::Failed && let Some((word, _)) = row.toggle() {
+            let gid = row.gid.clone();
+            actions = actions.child(button("retry", format!("{word} · Space"), p).h(rems(2.)).px(space::SM)
+                .text_color(p.accent).child(Icon::new(I::RotateCw).size(icon::SM)).child(word)
+                .on_click(cx.listener(move |v, _, _, cx| v.toggle(Some(&gid), cx))));
+        }
         if crate::limits::can_limit(row) {
             actions = actions.child(self.limit_button(row, cx));
         }

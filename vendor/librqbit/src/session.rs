@@ -115,7 +115,9 @@ pub struct Session {
     peer_id: Id20,
     announce_port: Option<u16>,
     listen_addr: Option<SocketAddr>,
-    dht: Option<Dht>,
+    dht: tokio::sync::OnceCell<Dht>,
+    dht_config: std::sync::Mutex<Option<DhtSessionConfig>>,
+    bind_device: Option<BindDevice>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
@@ -616,35 +618,7 @@ impl Session {
                 None
             };
 
-            let dht = if let Some(dht_config) = opts.dht.take() {
-                let dht = if let Some(persistence_config) = dht_config.persistence {
-                    PersistentDht::create(
-                        persistence_config,
-                        dht_config.port,
-                        opts.ipv4_only,
-                        dht_config.bootstrap_addrs,
-                        Some(token.clone()),
-                        bind_device.as_ref(),
-                    )
-                    .await
-                    .context("error initializing persistent DHT")?
-                } else {
-                    let listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
-                    DhtBuilder::with_config(DhtConfig {
-                        bootstrap_addrs: dht_config.bootstrap_addrs,
-                        cancellation_token: Some(token.child_token()),
-                        bind_device: bind_device.as_ref(),
-                        listen_addr: Some(listen_addr),
-                        ..Default::default()
-                    })
-                    .await
-                    .context("error initializing DHT")?
-                };
-
-                Some(dht)
-            } else {
-                None
-            };
+            let dht_config = opts.dht.take();
             let peer_opts = opts
                 .connect
                 .as_ref()
@@ -794,7 +768,9 @@ impl Session {
                 persistence,
                 bitv_factory,
                 peer_id,
-                dht,
+                dht: tokio::sync::OnceCell::new(),
+                dht_config: std::sync::Mutex::new(dht_config),
+                bind_device: bind_device.clone(),
                 peer_opts,
                 spawner: spawner.clone(),
                 output_folder: default_output_folder,
@@ -1043,7 +1019,47 @@ impl Session {
     }
 
     pub fn get_dht(&self) -> Option<&Dht> {
-        self.dht.as_ref()
+        self.dht.get()
+    }
+
+    async fn ensure_dht(&self) -> Option<&Dht> {
+        self.dht
+            .get_or_try_init(|| async {
+                let dht_config = self
+                    .dht_config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or(())?;
+                let result = if let Some(persistence_config) = dht_config.persistence {
+                    PersistentDht::create(
+                        persistence_config,
+                        dht_config.port,
+                        self.ipv4_only,
+                        dht_config.bootstrap_addrs,
+                        Some(self.cancellation_token.clone()),
+                        self.bind_device.as_ref(),
+                    )
+                    .await
+                    .context("error initializing persistent DHT")
+                } else {
+                    let listen_addr = dht_listen_addr(dht_config.port, None, self.ipv4_only);
+                    DhtBuilder::with_config(DhtConfig {
+                        bootstrap_addrs: dht_config.bootstrap_addrs,
+                        cancellation_token: Some(self.cancellation_token.child_token()),
+                        bind_device: self.bind_device.as_ref(),
+                        listen_addr: Some(listen_addr),
+                        ..Default::default()
+                    })
+                    .await
+                    .context("error initializing DHT")
+                };
+                result.map_err(|e| {
+                    error!("error initializing DHT: {e:#}");
+                })
+            })
+            .await
+            .ok()
     }
 
     fn merge_peer_opts(&self, other: Option<PeerConnectionOptions>) -> PeerConnectionOptions {
@@ -1274,11 +1290,17 @@ impl Session {
                 Some(metadata) => {
                     let mut peer_rx = None;
                     if !opts.paused && !opts.list_only {
+                        if !private {
+                            self.ensure_dht().await;
+                        }
                         peer_rx = make_peer_rx();
                     }
                     (metadata, peer_rx)
                 }
                 None => {
+                    if !private {
+                        self.ensure_dht().await;
+                    }
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
@@ -1567,7 +1589,7 @@ impl Session {
         let dht_rx = if is_private {
             None
         } else {
-            self.dht.as_ref().map(|dht| {
+            self.dht.get().map(|dht| {
                 dht.get_peers(info_hash, if announce { self.announce_port } else { None })
             })
         };
@@ -1677,6 +1699,12 @@ impl Session {
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        if !handle
+            .with_metadata(|m| m.info.info().private)
+            .unwrap_or(false)
+        {
+            self.ensure_dht().await;
+        }
         let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
         handle.start(peer_rx, false)?;
         self.try_update_persistence_metadata(handle).await;

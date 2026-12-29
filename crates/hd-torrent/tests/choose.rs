@@ -16,6 +16,7 @@ async fn suggested_files_can_be_accepted_after_metadata_without_another_prompt()
     let dir = data.path().join("downloads");
     let e = Engine::start(EngineConfig {
         data_dir: data.path().to_owned(), default_download_dir: dir.clone(), storage: StorageMode::Disk, listen_port: 0,
+        ..Default::default()
     }, Arc::new(|_| {})).await.unwrap();
     e.apply_preferences(false, false);
     let key = e.add_with(AddSource::Bytes { name: "movie.torrent".into(), data: sw.torrent_bytes.clone() },
@@ -35,7 +36,7 @@ async fn private_preview_can_be_discarded_or_claimed_later_and_added_paused() {
     let _g = engine_lock().await;
     let sw = Swarm::start(&[MIB]).await;
     let data = tempfile::tempdir().unwrap();
-    let cfg = EngineConfig { data_dir: data.path().to_owned(), default_download_dir: data.path().join("dl"), storage: StorageMode::Disk, listen_port: 0 };
+    let cfg = EngineConfig { data_dir: data.path().to_owned(), default_download_dir: data.path().join("dl"), storage: StorageMode::Disk, listen_port: 0, ..Default::default() };
     let e = Engine::start(cfg, Arc::new(|_| {})).await.unwrap();
     let preview = || e.add_with(AddSource::Bytes { name: "film.torrent".into(), data: sw.torrent_bytes.clone() },
         AddOptions { preview: true, ..Default::default() });
@@ -74,7 +75,7 @@ async fn a_torrent_of_two_files_waits_for_the_choice_and_downloads_only_the_chos
     let files = vec![("a.bin".to_string(), random_bytes(3 * MIB, 1)), ("b.bin".to_string(), random_bytes(2 * MIB, 2))];
     let sw = Swarm::start_named(&files).await;
     let data = tempfile::tempdir().unwrap();
-    let cfg = EngineConfig { data_dir: data.path().to_path_buf(), default_download_dir: data.path().join("dl"), storage: StorageMode::Disk, listen_port: 0 };
+    let cfg = EngineConfig { data_dir: data.path().to_path_buf(), default_download_dir: data.path().join("dl"), storage: StorageMode::Disk, listen_port: 0, ..Default::default() };
     let e: Arc<Engine> = Engine::start(cfg, Arc::new(|_| {})).await.expect("engine");
     e.set_ask_files(true).unwrap();
     e.set_ask_all_files(true).unwrap();
@@ -115,6 +116,7 @@ async fn a_torrent_can_go_into_the_named_folder_itself() {
     let data = tempfile::tempdir().unwrap();
     let e = Engine::start(EngineConfig {
         data_dir: data.path().to_owned(), default_download_dir: data.path().join("downloads"), storage: StorageMode::Disk, listen_port: 0,
+        ..Default::default()
     }, Arc::new(|_| {})).await.unwrap();
     let source = || AddSource::Bytes { name: "t.torrent".into(), data: sw.torrent_bytes.clone() };
     let place = |key| std::path::PathBuf::from(e.view(e.resolved(key).unwrap(), false).unwrap().output_folder);

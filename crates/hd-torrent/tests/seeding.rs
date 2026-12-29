@@ -13,7 +13,7 @@ use librqbit::{AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Ses
 use support::*;
 
 async fn disk_engine(data: &std::path::Path) -> Arc<Engine> {
-    let cfg = EngineConfig { data_dir: data.to_path_buf(), default_download_dir: data.join("downloads"), storage: StorageMode::Disk, listen_port: 0 };
+    let cfg = EngineConfig { data_dir: data.to_path_buf(), default_download_dir: data.join("downloads"), storage: StorageMode::Disk, listen_port: 0, ..Default::default() };
     Engine::start(cfg, Arc::new(|_| {})).await.expect("engine start")
 }
 
@@ -152,5 +152,74 @@ async fn a_ratio_limit_ends_seeding_once_enough_has_been_uploaded() {
     let seeding = Seeding::new(engine.clone(), data.path());
     seeding.tick().await;
     assert!(seeding.is_seeding(&engine.view(id, false).unwrap()), "the turn goes on after a restart");
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seeding_time_goes_on_after_a_restart() {
+    let _g = engine_lock().await;
+    let sw = Swarm::start(&[2 * MIB]).await;
+    let data = tempfile::tempdir().unwrap();
+    let engine = disk_engine(data.path()).await;
+    let id = finished_torrent(&sw, &engine).await;
+    let hash = engine.view(id, false).unwrap().info_hash;
+
+    // 1.8 s of a limit of 3 s, then the program ends
+    {
+        let seeding = Seeding::new(engine.clone(), data.path());
+        seeding.set_defaults(Overrides { ratio: Some(0.0), time_minutes: Some(0.05) });
+        seeding.tick().await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        seeding.tick().await;
+        seeding.flush();
+        assert!(seeding.is_seeding(&engine.view(id, false).unwrap()), "not yet at 3 s");
+    }
+
+    // another 1.6 s reach it
+    let seeding = Seeding::new(engine.clone(), data.path());
+    seeding.tick().await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    seeding.tick().await;
+    let v = engine.view(id, false).unwrap();
+    assert_eq!(v.state, "paused", "the time of both runs counts");
+    assert!(!seeding.is_seeding(&v));
+
+    // started again by the user, the time begins anew
+    seeding.resume(&hash, v.uploaded);
+    engine.start_torrent(id).await.unwrap();
+    assert!(wait_for(20, || engine.view(id, false).is_some_and(|v| v.state == "live")).await);
+    seeding.tick().await;
+    assert!(seeding.is_seeding(&engine.view(id, false).unwrap()), "a fresh turn");
+    engine.shutdown().await;
+}
+
+/// Another file chosen after the limit ended the seeding: when that one is there too, the seeding begins anew instead of ending at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_files_chosen_after_the_limit_begin_a_new_turn() {
+    let _g = engine_lock().await;
+    let sw = Swarm::start(&[MIB, MIB]).await;
+    let data = tempfile::tempdir().unwrap();
+    let engine = disk_engine(data.path()).await;
+    let options = AddTorrentOptions { initial_peers: Some(vec![sw.seeder_addr]), disable_trackers: true, overwrite: true, only_files: Some(vec![0]), ..Default::default() };
+    let h = engine.session.add_torrent(AddTorrent::from_bytes(sw.torrent_bytes.clone()), Some(options)).await.unwrap().into_handle().unwrap();
+    let id = h.id();
+    assert!(wait_for(60, || engine.view(id, false).is_some_and(|v| v.finished && v.state == "live")).await, "the first file is there");
+    let hash = engine.view(id, false).unwrap().info_hash;
+
+    let seeding = Seeding::new(engine.clone(), data.path());
+    seeding.set_defaults(Overrides { ratio: Some(0.0), time_minutes: Some(0.01) });
+    seeding.tick().await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    seeding.tick().await;
+    assert!(seeding.has_ended(&hash));
+    let kept = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(data.path().join("seeding.json")).unwrap()).unwrap();
+    assert!(kept()["seeded_secs"][&hash].as_f64().unwrap() > 0.5);
+
+    engine.select_files(id, &[0, 1], true).await.unwrap();
+    assert!(wait_for(20, || engine.view(id, false).is_some_and(|v| !v.finished)).await);
+    seeding.tick().await;
+    assert!(!seeding.has_ended(&hash));
+    assert!(kept()["seeded_secs"][&hash].is_null(), "the time of the turn before does not count");
+    assert!(kept()["turns"][&hash].is_u64(), "nor what it had uploaded");
     engine.shutdown().await;
 }

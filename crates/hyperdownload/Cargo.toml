@@ -3,6 +3,7 @@ name = "hyperdownload"
 description = "hyperdownload, the download manager add-on of rustyfiles"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

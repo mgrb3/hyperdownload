@@ -1,0 +1,189 @@
+{
+  "extDescription": {
+    "message": "将浏览器下载交由 rustyfiles 的下载管理器 hyperdownload 接管，支持多线程下载与断点续传。"
+  },
+  "takeOverDownloads": {
+    "message": "接管浏览器下载"
+  },
+  "leaveSmallerThanMb": {
+    "message": "小于此大小由浏览器下载 (MB)"
+  },
+  "excludedSitesLabel": {
+    "message": "不接管的网站（每行一个）"
+  },
+  "altClickHint": {
+    "message": "按住 Alt 键点击链接可直接使用浏览器下载。"
+  },
+  "lastDownloadsHeading": {
+    "message": "最近下载"
+  },
+  "nothingYet": {
+    "message": "暂无记录。"
+  },
+  "stateConnected": {
+    "message": "已连接 · hyperdownload"
+  },
+  "stateConnectedVersion": {
+    "message": "已连接 · hyperdownload $VERSION$",
+    "placeholders": {
+      "version": {
+        "content": "$1",
+        "example": "0.2.1"
+      }
+    }
+  },
+  "stateNotConnected": {
+    "message": "未连接：请在 rustyfiles 中安装 hyperdownload（设置 › 附加组件）"
+  },
+  "contextMenuDownload": {
+    "message": "使用 hyperdownload 下载"
+  },
+  "fallbackDownloadName": {
+    "message": "下载项"
+  },
+  "errorNoAnswer": {
+    "message": "无响应"
+  },
+  "logTaken": {
+    "message": "已接管"
+  },
+  "logTakenFromMenu": {
+    "message": "已接管（菜单）"
+  },
+  "logNotTakenFromMenu": {
+    "message": "菜单接管失败：$ERROR$",
+    "placeholders": {
+      "error": {
+        "content": "$1",
+        "example": "not running"
+      }
+    }
+  },
+  "logAlreadyDownloading": {
+    "message": "已在下载中（重复点击）"
+  },
+  "logLeftToBrowser": {
+    "message": "浏览器下载：$REASON$",
+    "placeholders": {
+      "reason": {
+        "content": "$1",
+        "example": "文件较小"
+      }
+    }
+  },
+  "reasonAltHeld": {
+    "message": "按住 Alt 键"
+  },
+  "reasonSaveAs": {
+    "message": "使用另存为"
+  },
+  "reasonExcludedSite": {
+    "message": "排除的网站"
+  },
+  "reasonFormPost": {
+    "message": "表单提交"
+  },
+  "reasonSmallFile": {
+    "message": "文件较小"
+  },
+  "takeOverMagnets": {
+    "message": "接管磁力链接",
+    "description": "Popup checkbox label: a magnet link clicked on a page goes to hyperdownload."
+  },
+  "logTakenMagnet": {
+    "message": "已接管（磁力链接）",
+    "description": "Log entry status when a clicked magnet link was handed to hyperdownload."
+  },
+  "slowMode": {
+    "message": "慢速模式",
+    "description": "Popup switch: downloads run at the slow limit while it is on."
+  },
+  "slowModeLimit": {
+    "message": "慢速模式（$LIMIT$）",
+    "description": "Popup switch, with the speed limit slow mode sets.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "1.0 MB/s"
+      }
+    }
+  },
+  "downloadsHeading": {
+    "message": "下载",
+    "description": "Popup heading above the unfinished downloads."
+  },
+  "moreDownloads": {
+    "message": "还有 $COUNT$ 个",
+    "description": "Popup line below the list when there are more unfinished downloads than it shows.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "5"
+      }
+    }
+  },
+  "statusPaused": {
+    "message": "已暂停",
+    "description": "State of a paused download."
+  },
+  "statusWaiting": {
+    "message": "等待中",
+    "description": "State of a download that waits for its turn."
+  },
+  "statusFailed": {
+    "message": "失败",
+    "description": "State of a failed download, when no reason is known."
+  },
+  "pauseAll": {
+    "message": "全部暂停",
+    "description": "Button that pauses every download."
+  },
+  "openDownloads": {
+    "message": "打开",
+    "description": "Button that opens the Downloads page of rustyfiles."
+  },
+  "resumeAll": {
+    "message": "全部继续",
+    "description": "Button that resumes every paused download."
+  },
+  "pause": {
+    "message": "暂停",
+    "description": "Button that pauses one download."
+  },
+  "resume": {
+    "message": "继续",
+    "description": "Button that resumes one download."
+  },
+  "retry": {
+    "message": "重试",
+    "description": "Button that tries a failed download again."
+  },
+  "dismiss": {
+    "message": "从列表中移除",
+    "description": "Tooltip of the button that takes a failed download off the list."
+  },
+  "showInMenu": {
+    "message": "在右键菜单中显示",
+    "description": "Popup checkbox label for the entry in the browser's right-click menu."
+  },
+  "skipPrivateWindows": {
+    "message": "隐私窗口由浏览器下载",
+    "description": "Popup checkbox label: downloads of private windows are not taken."
+  },
+  "skippedTypesLabel": {
+    "message": "由浏览器下载的文件类型",
+    "description": "Popup label above the list of file extensions."
+  },
+  "excludeThisSite": {
+    "message": "排除此网站",
+    "description": "Popup button that adds the site of the open tab to the list left to the browser."
+  },
+  "clearLog": {
+    "message": "清除",
+    "description": "Popup button that empties the list of last downloads."
+  },
+  "reasonFileType": {
+    "message": "文件类型由浏览器下载",
+    "description": "Reason a download stayed in the browser because its file type is in the list."
+  }
+}

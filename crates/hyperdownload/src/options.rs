@@ -8,13 +8,15 @@ const OFFER: &str = "hd-offer-clipboard";
 const SLOW: &str = "hd-slow-mode";
 const START: &str = "hd-start-with-windows";
 const SCHEDULED: &str = "hd-slow-schedule-enabled";
-const SWITCHES: [(&str, bool); 15] = [
+const SWITCHES: [(&str, bool); 19] = [
     (OPEN, true), (OFFER, false), (SLOW, false), (SCHEDULED, false),
     ("hd-notify-started", true), ("hd-notify-finished", true),
     ("hd-notify-torrents-only", false), ("hd-show-tray", false),
     (START, false), ("hd-sort-by-kind", false), ("hd-ask-files", true),
     ("hd-passthrough", false), ("hd-remember-position", true),
     ("hd-directlook", false), ("hd-video-sites", false),
+    ("enable-dht", true), ("bt-enable-lpd", true),
+    ("hd-bt-listen", true), ("hd-enable-upnp", true),
 ];
 const PORT: &str = "listen-port";
 const SPLIT: &str = "split";
@@ -130,6 +132,10 @@ impl Options {
     pub fn port(&self) -> u16 {
         self.0.lock().unwrap()[PORT].as_u64().and_then(|n| u16::try_from(n).ok())
             .filter(|&n| n > 0).unwrap_or(6891)
+    }
+
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        boolean(&self.0.lock().unwrap()[key]).unwrap_or(default)
     }
 
     pub fn connections(&self) -> usize {
@@ -436,5 +442,41 @@ mod tests {
         assert_eq!(saved.export(json!({}))[OFFER], "true");
         std::fs::remove_file(path.join("options.json")).unwrap();
         std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn torrent_privacy_defaults_malformed_fallback_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ["enable-dht", "bt-enable-lpd", "hd-bt-listen", "hd-enable-upnp"];
+
+        let defaults = Options::read(dir.path());
+        let exported = defaults.export(json!({}));
+        for key in keys {
+            assert_eq!(exported[key], "true", "default for {key}");
+            assert!(defaults.flag(key, true), "flag default for {key}");
+        }
+
+        // Malformed values in options.json fall back safely to true.
+        std::fs::write(
+            dir.path().join("options.json"),
+            json!({"enable-dht": "maybe", "bt-enable-lpd": 42, "hd-bt-listen": null, "hd-enable-upnp": []}).to_string(),
+        ).unwrap();
+        let malformed = Options::read(dir.path());
+        let exported = malformed.export(json!({}));
+        for key in keys {
+            assert_eq!(exported[key], "true", "fallback for {key}");
+            assert!(malformed.flag(key, true), "flag fallback for {key}");
+        }
+
+        malformed.change(dir.path(), &json!({
+            "enable-dht": false, "bt-enable-lpd": "false",
+            "hd-bt-listen": false, "hd-enable-upnp": "false",
+        })).unwrap();
+        let restored = Options::read(dir.path());
+        let exported = restored.export(json!({}));
+        for key in keys {
+            assert_eq!(exported[key], "false", "persisted for {key}");
+            assert!(!restored.flag(key, true), "flag persisted for {key}");
+        }
     }
 }

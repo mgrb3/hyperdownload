@@ -112,6 +112,7 @@ struct Book {
 struct Shared {
     global: std::sync::OnceLock<crate::Limit>,
     on_place: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    on_claim: std::sync::OnceLock<Box<dyn Fn(&Path) + Send + Sync>>,
     limit: crate::Limit,
     req: Request,
     book: Mutex<Book>,
@@ -130,6 +131,7 @@ impl Shared {
         Shared {
             global: Default::default(),
             on_place: Default::default(),
+            on_claim: Default::default(),
             limit: crate::Limit::new(0),
             book: Mutex::new(Book::new(req.url.clone(), req.cookie.clone(), req.referer.clone())),
             req,
@@ -356,6 +358,11 @@ impl Download {
     /// then, or the file is nobody's when the program is ended a moment later.
     pub fn on_place(&self, tell: impl Fn() + Send + Sync + 'static) {
         let _ = self.shared.on_place.set(Box::new(tell));
+    }
+
+    /// Calls `tell` with the file it is about to begin, before anything of it is on the disk.
+    pub fn on_claim(&self, tell: impl Fn(&Path) + Send + Sync + 'static) {
+        let _ = self.shared.on_claim.set(Box::new(tell));
     }
 
     pub fn set_limit(&self, rate: u32) { self.shared.limit.set(rate); }
@@ -655,10 +662,12 @@ pub fn take_over_state(target: &Path, kept: &Path) {
 }
 
 /// A name in `dir` that is free, and its unfinished file, made for this download alone. (Two that started at once saw the same name
-/// free, wrote into one file, and both said they were complete.)
-fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+/// free, wrote into one file, and both said they were complete.) `tell` hears the name before the file is made.
+fn claim(dir: &Path, name: &str, tell: impl Fn(&Path)) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+    let since = Instant::now();
     loop {
         let target = names::free_path(dir, name, |p| p.exists() || part_of(p).exists());
+        tell(&target);
         match OpenOptions::new().create_new(true).write(true).open(part_of(&target)) {
             // (the other one got its whole file between the look and the claim)
             Ok(file) if target.exists() => {
@@ -667,6 +676,10 @@ fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::E
             }
             Ok(file) => return Ok((target, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // (Windows also refuses a name whose file is just being renamed or removed: it is free, or taken, a moment later)
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && since.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => return Err((target, e)),
         }
     }
@@ -688,7 +701,7 @@ fn write_state(target: &Path, saved: &Saved) {
         let mut tmp = state_of(target).into_os_string();
         tmp.push(".tmp");
         // (on the disk before it takes the old one's place: after a power cut the new name could stand for an empty file)
-        if File::create(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all())).is_ok() {
+        if File::create(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|()| flushed(f.sync_all()))).is_ok() {
             let _ = std::fs::rename(&tmp, state_of(target));
         }
     }
@@ -706,6 +719,19 @@ fn write_at(f: &File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+/// What a flush said, without the refusal of a drive that has no such command (some cloud and network drives): the bytes are written
+/// there as far as anyone can tell, and a download to it must not fail for that.
+fn flushed(r: std::io::Result<()>) -> std::io::Result<()> {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED
+    let no_such_command = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::Unsupported || cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50 | 120))
+    };
+    match r {
+        Err(e) if no_such_command(&e) => Ok(()),
+        other => other,
+    }
 }
 
 /// Has NTFS keep the parts not written yet as holes, as librqbit does for a torrent's files. A file system without sparse files
@@ -1080,7 +1106,7 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
             let target = req.dir.join(&name);
             OpenOptions::new().write(true).open(part_of(&target)).map_err(|e| (target.clone(), e)).map(|f| (target, f))
         }
-        false => claim(&req.dir, &name),
+        false => claim(&req.dir, &name, |target| if let Some(tell) = shared.on_claim.get() { tell(target); }),
     };
     let (target, file) = match place {
         Ok((target, file)) => (target, Arc::new(file)),
@@ -1301,7 +1327,7 @@ fn rest(shared: &Shared, tries: u32) -> bool {
 /// The finished file gets its name (a free one, if the name was taken meanwhile); the state beside it goes.
 fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
     // (a disk that could not take the last bytes says so here: the file is not whole then)
-    let synced = file.sync_all();
+    let synced = flushed(file.sync_all());
     drop(file);
     let cancelled = || shared.cancel.load(Ordering::SeqCst);
     if cancelled() {
@@ -1584,7 +1610,7 @@ impl Keeper {
     fn keep(&mut self, file: &Arc<File>, target: &Path, saved: Saved) {
         let (open, file, target) = (self.open.clone(), file.clone(), target.to_path_buf());
         self.busy = Some(thread::spawn(move || {
-            if file.sync_data().is_err() {
+            if flushed(file.sync_data()).is_err() {
                 return;
             }
             // (the file is let go before the lock: the leader may rename it right after)
@@ -1748,6 +1774,16 @@ mod gdrive_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn free_space_check_accounts_for_existing_partial_file() {
+        let dir = Path::new(r"C:\Downloads");
+        assert!(check_free_space(dir, 1000, 0, None).is_ok());
+        assert!(check_free_space(dir, 1000, 0, Some(1000)).is_ok());
+        assert!(check_free_space(dir, 1000, 600, Some(400)).is_ok());
+        let err = check_free_space(dir, 2 << 20, 512 << 10, Some(1 << 20)).unwrap_err();
+        assert!(err.contains("not enough disk space") && err.contains("1.5 MB") && err.contains("1.0 MB"), "{err}");
+    }
 
     #[test]
     fn rewrites_file_d_share_links() {
@@ -2121,6 +2157,19 @@ mod gdrive_tests {
         }
     }
 
+    #[test]
+    fn a_drive_without_a_flush_is_no_error_and_a_full_disk_is() {
+        assert!(flushed(Ok(())).is_ok());
+        assert!(flushed(Err(std::io::ErrorKind::Unsupported.into())).is_ok());
+        assert!(flushed(Err(std::io::ErrorKind::StorageFull.into())).is_err());
+        #[cfg(windows)]
+        {
+            assert!(flushed(Err(std::io::Error::from_raw_os_error(1))).is_ok());
+            // (a device that failed)
+            assert!(flushed(Err(std::io::Error::from_raw_os_error(1117))).is_err());
+        }
+    }
+
     /// The unfinished file has its whole length from the start: counted as there, a resume on a full disk was let through.
     #[test]
     fn a_file_counts_by_what_it_takes_on_the_disk() {
@@ -2136,15 +2185,6 @@ mod gdrive_tests {
         assert_eq!(on_disk(&p), 0);
     }
 
-    #[test]
-    fn free_space_check_accounts_for_existing_partial_file() {
-        let dir = Path::new(r"C:\Downloads");
-        assert!(check_free_space(dir, 1000, 0, None).is_ok());
-        assert!(check_free_space(dir, 1000, 0, Some(1000)).is_ok());
-        assert!(check_free_space(dir, 1000, 600, Some(400)).is_ok());
-        let err = check_free_space(dir, 2 << 20, 512 << 10, Some(1 << 20)).unwrap_err();
-        assert!(err.contains("not enough disk space") && err.contains("1.5 MB") && err.contains("1.0 MB"), "{err}");
-    }
 }
 
 #[cfg(all(test, windows))]
@@ -2162,5 +2202,49 @@ mod sparse_tests {
         assert!(f.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0);
         drop(f);
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod claim_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Windows refuses a name whose file is being removed while somebody still has it open. When that happens between the look for a free
+    /// name and the claim, it is over in a moment, and no reason for a download to fail.
+    #[test]
+    fn a_name_that_is_just_being_released_does_not_end_a_download() {
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let dir = std::env::temp_dir().join(format!("hd-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = part_of(&dir.join("f.bin"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let other = thread::spawn({
+            let (part, stop) = (part.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok(going) = OpenOptions::new().create_new(true).write(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&part) else { continue };
+                    let reader = File::open(&part);
+                    drop(going);
+                    drop(reader);
+                }
+            }
+        });
+        let since = Instant::now();
+        let mut refused = Vec::new();
+        while since.elapsed() < Duration::from_secs(1) {
+            match claim(&dir, "f.bin", |_| {}) {
+                Ok((target, file)) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(part_of(&target));
+                }
+                Err((_, e)) => refused.push(e),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        other.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused.is_empty(), "{} refused, the first: {}", refused.len(), refused[0]);
     }
 }
