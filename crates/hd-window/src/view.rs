@@ -9,7 +9,7 @@ use crate::bars;
 use crate::downloads::{Downloads, Remove};
 use crate::launch::Page;
 use crate::look::Palette;
-use crate::model::{Filter, KINDS, STATES, Sort, bytes};
+use crate::model::{Filter, KINDS, SOURCES, STATES, Sort, bytes};
 
 pub fn glyph(filter: Filter) -> I {
     match filter {
@@ -17,7 +17,7 @@ pub fn glyph(filter: Filter) -> I {
         Filter::Seeding => I::Upload, Filter::Paused => I::Pause, Filter::Finished => I::CircleCheck,
         Filter::Failed => I::CircleAlert, Filter::Music => I::FileMusic, Filter::Videos => I::FileVideoCamera,
         Filter::Archives => I::FileArchive, Filter::Programs => I::AppWindow, Filter::Documents => I::FileText,
-        Filter::Other => I::File,
+        Filter::Other => I::File, Filter::Torrents => I::Magnet, Filter::Web => I::Globe,
     }
 }
 
@@ -98,9 +98,9 @@ impl Downloads {
         let p = self.look.palette;
         let mut filters = v_flex().id("filters").flex_1().min_h_0().overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll).gap(space::XXS).p(space::SM);
-        for (ix, f) in STATES.into_iter().chain(KINDS).enumerate() {
+        for (ix, f) in STATES.into_iter().chain(KINDS).chain(SOURCES).enumerate() {
             let count = self.state.rows.iter().filter(|r| r.matches(f)).count();
-            let selected = self.filter == f;
+            let selected = self.filter == f && self.category.is_none();
             if f == Filter::Videos {
                 filters = filters.child(div().h(BORDER).flex_shrink_0().mx(space::XS).my(space::SM).bg(p.divider))
                     .when(!compact, |d| d.child(ty::CAPTION.apply(div()).px(space::SM).pb(space::XS)
@@ -121,6 +121,10 @@ impl Downloads {
                     v.focus.focus(window, cx);
                 })));
         }
+        filters = filters.children(self.category_rows(compact, cx));
+        // The speed of all downloads in the last minute, behind the line with the free space: it takes no room from the list.
+        let total = self.history.minute("", std::time::Instant::now());
+        let peak = total.iter().copied().max().unwrap_or(0).max(1) as f32;
         v_flex().h_full().flex_shrink_0().bg(p.sidebar).border_r(BORDER).border_color(p.divider)
             .w(if compact { rems(3.5) } else { rems(12.5) })
             .child(button("add", "Add downloads · Ctrl+N", p).mx(space::SM).mt(space::MD).mb(space::XS)
@@ -133,20 +137,31 @@ impl Downloads {
             .child(v_flex().relative().min_h_0().flex_1().child(filters)
                 .child(Scrollbar::vertical("filter-scroll", &self.sidebar_scroll, ScrollbarMode::Hover)))
             .when(!compact, |d| d.children(self.state.disk.as_ref().map(|label|
-                ty::CAPTION.apply(h_flex()).gap(space::SM).p(space::MD).text_color(p.secondary)
-                    .border_t(BORDER).border_color(p.divider).child(Icon::new(I::HardDrive).size(icon::MD))
+                ty::CAPTION.apply(h_flex()).id("disk").relative().flex_none().gap(space::SM).p(space::MD).text_color(p.secondary)
+                    .border_t(BORDER).border_color(p.divider)
+                    .when(total.iter().any(|n| *n > 0), |d| d.tooltip(|_, cx| tooltip::text("Speed in the last minute", cx))
+                        .child(h_flex().absolute().inset_0().items_end().gap(px(1.)).children(total.iter().map(|&n|
+                            div().flex_1().h(relative(n as f32 / peak * 0.9)).bg(crate::bars::ember().opacity(0.28))))))
+                    .child(Icon::new(I::HardDrive).size(icon::MD))
                     .child(div().truncate().child(label.clone())))))
     }
 
     fn toolbar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.look.palette;
         let label = if self.selected.len() > 1 { format!("{} selected", self.selected.len()) }
+            else if let Some(c) = self.category.as_ref().and_then(|id| self.categories.find(id)) { format!("{} · {}", c.name, self.visible.len()) }
             else if self.filter == Filter::All { format!("Downloads · {}", self.visible.len()) }
             else { format!("{} · {}", self.filter.label(), self.visible.len()) };
         h_flex().id("toolbar").flex_shrink_0().px(space::LG).h(rems(3.25)).gap(space::SM)
             .border_b(BORDER).border_color(p.divider)
             .child(ty::LABEL.apply(div()).min_w_0().flex_1().truncate().child(label))
             .when(self.busy, |d| d.child(ty::CAPTION.apply(div()).text_color(p.secondary).child("Updating…")))
+            .when(self.state.rows.iter().any(|r| matches!(r.state, Filter::Downloading | Filter::Queued | Filter::Seeding)), |d| d.child(
+                action(I::Pause, "Pause all", p).on_click(cx.listener(|v, _, _, cx|
+                    v.run_change(|client| client.rpc("aria2.pauseAll", vec![]).map(|_| ()), cx)))))
+            .when(self.state.rows.iter().any(|r| r.state == Filter::Paused), |d| d.child(
+                action(I::Play, "Resume all", p).on_click(cx.listener(|v, _, _, cx|
+                    v.run_change(|client| client.rpc("aria2.unpauseAll", vec![]).map(|_| ()), cx)))))
             .when(!self.visible.is_empty(), |d| d.child(button("sort", "Sort downloads", p)
                 .px(space::SM).h(rems(2.)).text_color(p.secondary)
                 .child(Icon::new(I::ArrowDownWideNarrow).size(icon::SM))
@@ -243,9 +258,9 @@ impl Downloads {
             actions = actions.child(action(I::FolderOpen, "Show in folder", p)
                 .on_click(cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.open(ix, true, cx); })));
         }
-        if crate::limits::can_limit(r) {
+        {
             let gid = r.gid.clone();
-            actions = actions.child(action(I::Ellipsis, "More actions and speed limit", p)
+            actions = actions.child(action(I::Ellipsis, "More actions", p)
                 .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     v.sort_open = false;
@@ -363,12 +378,17 @@ impl Downloads {
             .when(!small, |d| d.child(div().flex_1().truncate().child(status)))
             .when(small && width >= self.look.rem * 22., |d| d.child(self.rates()).child(div().flex_1()))
             .child(self.slow_button("slow-footer", !small, cx))
+            .child(self.finish_button(!small, cx))
             .child(button("speed-settings", format!("Speed and queue · {}", self.speed_summary()), p)
                 .h(rems(1.625)).px(space::XS).child(Icon::new(I::Gauge).size(icon::SM))
                 .when(!small || width < self.look.rem * 22., |d| d.child(self.speed_summary()))
                 .on_click(cx.listener(|v, _, window, cx| v.edit_limits(None, window, cx))))
             .when(compact, |d| d.children(self.state.disk.clone().map(|s| div().min_w_0().truncate().child(s))));
         v_flex().flex_1().min_h_0()
+            .children(self.finish_banner(cx))
+            .children(self.moving.as_ref().map(|name| h_flex().flex_none().gap(space::SM).px(space::MD).py(space::SM).bg(p.card)
+                .child(Icon::new(I::FolderInput).size(icon::MD).text_color(p.accent))
+                .child(div().flex_1().truncate().child(format!("Moving {name}…")))))
             .children(self.banner.as_ref().filter(|_| !short).map(|text| {
                 let name = crate::add::batch::parse(text).iter().find(|l| l.valid()).map(|l| l.label()).unwrap_or_default();
                 h_flex().flex_none().gap(space::SM).px(space::MD).py(space::XS).bg(p.card)
@@ -423,6 +443,7 @@ impl Render for Downloads {
                 Page::Settings => self.settings(width, cx),
             })
             .children(self.more_menu(window, cx))
+            .children(self.finish_choices(cx))
             .children(self.dialog.clone())
             .children(self.sheet.clone())
             .when(self.dragging, |d| d.child(v_flex().id("drop-target").absolute().inset_0().occlude().items_center().justify_center()

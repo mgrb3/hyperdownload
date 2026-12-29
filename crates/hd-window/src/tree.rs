@@ -14,6 +14,8 @@ pub struct File {
     pub path: String,
     pub kind: String,
     pub done: u64,
+    /// It is downloaded before the other files.
+    pub high: bool,
     bytes: u64,
     selected: bool,
     included: bool,
@@ -60,6 +62,7 @@ impl Tree {
             files.push(File {
                 index, path: item["path"].as_str()?.replace('\\', "/"),
                 done: item["completedLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+                high: item["hdPriority"] == 2,
                 bytes: item["length"].as_str()?.parse().ok()?,
                 kind: item["kind"].as_str().unwrap_or_default().into(),
                 selected, included: selected, suggested: suggested.contains(&index),
@@ -128,6 +131,7 @@ impl Tree {
         let editing = self.changed();
         for (old, new) in self.files.iter_mut().zip(next.files) {
             old.done = new.done;
+            old.high = new.high;
             old.included = new.included;
             if !editing { old.selected = new.selected; }
         }

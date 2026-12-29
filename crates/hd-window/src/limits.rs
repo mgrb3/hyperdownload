@@ -194,6 +194,49 @@ impl Downloads {
             .on_click(cx.listener(move |v, _, window, cx| v.edit_limits(Some(&gid), window, cx)))
     }
 
+    fn more_items(&self, row: &Row) -> Vec<(&'static str, I, fn(&mut Self, String, &mut Window, &mut Context<Self>))> {
+        let mut items: Vec<(&'static str, I, fn(&mut Self, String, &mut Window, &mut Context<Self>))> = vec![];
+        if !row.source.is_empty() {
+            items.push(("Copy link", I::Copy, |v, gid, _, cx| {
+                if let Some(row) = v.state.rows.iter().find(|r| r.gid == gid) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(crate::detail::link(row)));
+                }
+            }));
+        }
+        if !row.torrent && matches!(row.state, Filter::Paused | Filter::Failed) {
+            items.push(("Paste a new link…", I::Link, |v, gid, window, cx| v.new_link(gid, window, cx)));
+        }
+        if row.torrent && !row.choice && !row.source.is_empty() && row.group() != Filter::Finished {
+            items.push((if row.sequential { "Download in any order" } else { "Download in order" }, I::ArrowDownWideNarrow, |v, gid, _, cx| {
+                let on = !v.state.rows.iter().any(|r| r.gid == gid && r.sequential);
+                v.run_change(move |client| client.rpc("hd.setSequential", vec![json!(gid), json!(on)]).map(|_| ()), cx);
+            }));
+        }
+        if self.moving.is_none() && crate::mover::can_move(row) {
+            items.push(("Move to folder…", I::FolderInput, |v, gid, window, cx| v.move_to_folder(gid, window, cx)));
+        }
+        items
+    }
+
+    /// The link of a web download ran out: a fresh one goes on with the part that is there.
+    fn new_link(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = crate::add::clipboard(cx).filter(|t| !t.contains('\n') && t.starts_with("http")).unwrap_or_default();
+        let question = crate::ask::Question {
+            title: "Paste a new link", ok: "Continue", fields: vec![crate::ask::Field::new("Link", text)], extra: None,
+            hint: "When a link has expired, get a fresh one for the same file. The part that is there is kept.",
+        };
+        self.ask(question, window, cx, move |v, texts, cx| {
+            let url = texts.into_iter().next().unwrap_or_default();
+            if !(url.starts_with("http://") || url.starts_with("https://")) { return Err("Paste a link that starts with http or https."); }
+            let gid = gid.clone();
+            v.run_change(move |client| {
+                client.rpc("hd.setUrl", vec![json!(gid), json!(url)])?;
+                client.rpc("aria2.unpause", vec![json!(gid)]).map(|_| ())
+            }, cx);
+            Ok(())
+        });
+    }
+
     pub fn more_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let (gid, at) = self.more.as_ref()?;
         let row = self.state.rows.iter().find(|r| r.gid == *gid)?;
@@ -201,8 +244,24 @@ impl Downloads {
         let mut menu = tokens::raised(v_flex()).id("download-actions").occlude().p(space::XS).w(rems(15.))
             .max_w(window.viewport_size().width - px(16.))
             .bg(p.card).border_color(p.border).max_h(window.viewport_size().height - px(24.)).overflow_y_scroll()
-            .on_mouse_down_out(cx.listener(|v, _, _, cx| { v.more = None; cx.notify(); }))
-            .child(self.limit_button(row, cx).justify_start().track_focus(&self.sort_focus));
+            .on_mouse_down_out(cx.listener(|v, _, _, cx| { v.more = None; cx.notify(); }));
+        let mut first = Some(&self.sort_focus);
+        if can_limit(row) {
+            menu = menu.child(self.limit_button(row, cx).justify_start().track_focus(&self.sort_focus));
+            first = None;
+        }
+        for (name, symbol, act) in self.more_items(row) {
+            let id = gid.clone();
+            menu = menu.child(button(name, name, p).justify_start().px(space::SM).h(rems(2.))
+                .when_some(first.take(), |d, focus| d.track_focus(focus))
+                .child(Icon::new(symbol).size(icon::SM)).child(name)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.more = None;
+                    v.focus.focus(window, cx);
+                    act(v, id.clone(), window, cx);
+                    cx.notify();
+                })));
+        }
         if let Some(pos) = row.position {
             let count = self.state.rows.iter().filter(|r| r.position.is_some()).count() as u64;
             for (name, symbol, delta) in [("Move up · Alt+↑", I::ArrowUp, -1), ("Move down · Alt+↓", I::ArrowDown, 1)] {
@@ -227,6 +286,25 @@ impl Downloads {
                         v.run_change(move |client| client.change(vec![(method, id)]), cx);
                     })));
             }
+        }
+        if !self.categories.list.is_empty() {
+            let now = self.categories.of(row).map(|c| c.id.clone());
+            let mut list = h_flex().flex_wrap().gap(space::XXS).px(space::XS).pb(space::XS);
+            for (i, c) in self.categories.list.iter().enumerate() {
+                let on = now.as_ref() == Some(&c.id);
+                let (id, to) = (gid.clone(), (!on).then(|| c.id.clone()));
+                let tip = if on { format!("Take out of {}", c.name) } else { format!("Put into {}", c.name) };
+                list = list.child(button(("put", i), tip, p).px(space::XS).h(rems(1.75)).gap(space::XS)
+                    .when(on, |d| d.bg(p.selection).text_color(p.accent))
+                    .child(crate::categories::dot(c.color)).child(ty::CAPTION.apply(div()).max_w(rems(9.)).truncate().child(c.name.clone()))
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.more = None;
+                        v.focus.focus(window, cx);
+                        v.assign_category(&id, to.clone(), cx);
+                        cx.notify();
+                    })));
+            }
+            menu = menu.child(ty::CAPTION.apply(div()).px(space::SM).pt(space::XS).text_color(p.secondary).child("Category")).child(list);
         }
         Some(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu).into_any_element())
     }

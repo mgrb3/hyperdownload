@@ -8,12 +8,14 @@ mod folders;
 pub enum Filter {
     All, Downloading, Queued, Paused, Seeding, Finished, Failed,
     Videos, Music, Archives, Programs, Documents, Other,
+    Torrents, Web,
 }
 
 use Filter::*;
 
 pub const STATES: [Filter; 7] = [All, Downloading, Queued, Paused, Seeding, Finished, Failed];
 pub const KINDS: [Filter; 6] = [Videos, Music, Archives, Programs, Documents, Other];
+pub const SOURCES: [Filter; 2] = [Torrents, Web];
 
 impl Filter {
     pub fn label(self) -> &'static str {
@@ -21,7 +23,7 @@ impl Filter {
             All => "All", Downloading => "Downloading", Queued => "Queued", Paused => "Paused",
             Seeding => "Seeding", Finished => "Finished", Failed => "Failed", Videos => "Videos",
             Music => "Music", Archives => "Archives", Programs => "Programs", Documents => "Documents",
-            Other => "Other",
+            Other => "Other", Torrents => "Torrents", Web => "Web downloads",
         }
     }
 
@@ -81,6 +83,7 @@ pub struct Row {
     pub main_file: Option<usize>,
     pub bar: Bar,
     pub choice: bool,
+    pub sequential: bool,
     error: String,
     search: String,
 }
@@ -162,7 +165,14 @@ impl Row {
             main_file: Some(num(&v["hdMainFile"]) as usize).filter(|i| *i != 0),
             eta: v["hdEta"].as_u64().or_else(|| (total > done).then(|| (total - done).checked_div(speed)).flatten()),
             uploaded: num(&v["uploadLength"]), bar, choice, error, search,
+            sequential: v["hdSequential"] == true,
         })
+    }
+
+    /// The file was moved by this window.
+    pub fn place(&mut self, file: PathBuf) {
+        self.folder = file.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        self.file = Some(file);
     }
 
     pub fn group(&self) -> Filter {
@@ -170,7 +180,7 @@ impl Row {
     }
 
     pub fn matches(&self, filter: Filter) -> bool {
-        filter == All || filter == self.state || filter == self.group() || filter == self.kind
+        filter == All || filter == Torrents && self.torrent || filter == Web && !self.torrent || filter == self.state || filter == self.group() || filter == self.kind
     }
 
     pub fn fraction(&self) -> f32 {

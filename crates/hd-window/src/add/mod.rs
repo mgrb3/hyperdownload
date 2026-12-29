@@ -84,6 +84,8 @@ pub struct Sheet {
     limited: bool,
     by_kind: bool,
     ask_files: bool,
+    /// The category picked for these downloads. Without one a category's own rules choose.
+    category: Option<String>,
     free: Option<u64>,
     disk_due: Instant,
     checking_disk: bool,
@@ -137,7 +139,7 @@ impl Sheet {
         let mut sheet = Self {
             owner, client: None, links, folder, existing, entries: vec![], seq: 0,
             limited, start: if limited { Start::Queue } else { Start::Now }, by_kind: false,
-            ask_files: true, free: None, disk_due: Instant::now(),
+            ask_files: true, category: None, free: None, disk_due: Instant::now(),
             checking_disk: false, changed: Instant::now(), busy: false, message: None,
             scope: cx.focus_handle(), first, browse_focus: cx.focus_handle().tab_stop(true), submit_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(), opened: Instant::now(),
@@ -381,6 +383,7 @@ impl Sheet {
         let target = if watch { self.watch_target() } else { None };
         let Some(client) = self.client.clone() else { return };
         let mut jobs = Vec::new();
+        let mut categories = std::collections::HashMap::new();
         for e in self.entries.iter().filter(|e| e.line.valid()) {
             let mut dir = e.folder.clone().unwrap_or_else(|| PathBuf::from(self.folder.read(cx).value().as_str()));
             if self.by_kind && e.folder.is_none() && (e.tree.is_some() || e.line.kind == Kind::Http) {
@@ -394,6 +397,11 @@ impl Sheet {
                 "hd-force-start": watch, "hd-from-sheet": !e.external});
             jobs.push((e.id, transfer::Job { line: e.line.clone(), gid: e.gid.clone(),
                 files: e.tree.as_ref().map(Tree::indices), existing: self.existing.is_some(), options }));
+            let name = e.tree.as_ref().and_then(Tree::main_path).map_or_else(|| e.line.label(), str::to_owned);
+            let link = if e.line.kind == Kind::Http { e.line.source.as_str() } else { "" };
+            if let Some(owner) = self.owner.upgrade() && let Some(id) = owner.read(cx).categories.for_new(self.category.as_ref(), &name, link) {
+                categories.insert(e.id, id);
+            }
         }
         self.busy = true;
         self.scope.focus(window, cx);
@@ -407,7 +415,12 @@ impl Sheet {
                 s.entries.retain(|e| e.line.valid());
                 for (id, result) in results {
                     match result {
-                        Ok(()) => s.entries.retain(|e| e.id != id),
+                        Ok(gid) => {
+                            s.entries.retain(|e| e.id != id);
+                            if let (Some(gid), Some(category)) = (gid, categories.remove(&id)) {
+                                let _ = s.owner.update(cx, |v, cx| v.categorise_new(gid, category, cx));
+                            }
+                        }
                         Err(error) => {
                             if let Some(e) = s.entries.iter_mut().find(|e| e.id == id) { e.error = Some(error); }
                         }
