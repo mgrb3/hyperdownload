@@ -963,6 +963,7 @@ mod state_tests {
         let places = crate::host::places_in(tmp.path());
         let engine = Engine::start(EngineConfig {
             data_dir: data.join("torrent"), default_download_dir: legacy.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let make = || Arc::new(Hub::new("test".into(), places.data.clone(), places.downloads.clone(), engine.clone()));
         let hub = make();
@@ -1035,6 +1036,7 @@ mod state_tests {
         let downloads = data.join("downloads");
         let engine = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let checksum = "a".repeat(64);
         std::fs::write(data.join("jobs.json"), json!([{
@@ -1071,6 +1073,7 @@ mod state_tests {
         let downloads = data.join("downloads");
         let engine = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let hub = Arc::new(Hub::new("test".into(), data.clone(), downloads.clone(), engine.clone()));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1152,6 +1155,7 @@ mod state_tests {
         let downloads = data.join("downloads");
         let e = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let (id, _) = sw.engine_add(&e).await;
         e.select_files(id, &[0], true).await.unwrap();
@@ -1222,6 +1226,7 @@ mod state_tests {
         std::fs::write(data.join("jobs.json"), jobs.to_string()).unwrap();
         let e = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let hub = Arc::new(Hub::new("test".into(), data, downloads, e.clone()));
         for method in ["hd.removeWithFiles", "aria2.remove"] {
@@ -1247,6 +1252,7 @@ mod state_tests {
         let data = tmp.path().to_path_buf();
         let engine = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: data.join("downloads"), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let hub = Arc::new(Hub::new("test".into(), data.clone(), data.join("downloads"), engine.clone()));
         // (it takes connections and never answers)
@@ -1276,6 +1282,7 @@ mod state_tests {
         let downloads = data.join("downloads");
         let e = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         let hub = Arc::new(Hub::new("test".into(), data, downloads, e.clone()));
         // Keep the first connection alive until the second local seed joins.
@@ -1312,6 +1319,7 @@ mod state_tests {
         std::fs::create_dir_all(&data).unwrap();
         let e = Engine::start(EngineConfig {
             data_dir: data.clone(), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 0,
+            ..Default::default()
         }, Arc::new(|_| {})).await.unwrap();
         async fn add(hub: &Arc<Hub>, url: &str, options: Value) -> String {
             let mut options = options;

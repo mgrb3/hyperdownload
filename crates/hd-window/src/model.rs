@@ -233,6 +233,7 @@ impl Row {
             Downloading if self.bar != Bar::Searching => Some(("Pause", "aria2.pause")),
             Seeding => Some(("Stop sharing", "aria2.pause")),
             Paused => Some(("Resume", "aria2.unpause")),
+            Failed if !self.choice => Some(("Retry", "aria2.unpause")),
             Queued if self.position.is_some() => Some(("Start now", "aria2.forceStart")),
             _ => None,
         }
@@ -394,6 +395,7 @@ mod tests {
         let r = Row::parse(&v).unwrap();
         assert_eq!(r.bar, Bar::None);
         assert_eq!(r.caption(), "Failed · no peers");
+        assert_eq!(r.toggle(), Some(("Retry", "aria2.unpause")));
     }
 
     #[test]

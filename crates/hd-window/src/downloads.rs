@@ -372,6 +372,13 @@ impl Downloads {
         self.change(jobs, cx);
     }
 
+    pub fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        let jobs = self.visible.iter().map(|i| &self.state.rows[*i])
+            .filter(|r| r.state == Filter::Failed)
+            .filter_map(|r| Some((r.toggle()?.1, r.gid.clone()))).collect();
+        self.change(jobs, cx);
+    }
+
     pub fn confirm(&mut self, scope: Remove, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.dialog.is_some() { return; }
         let rows: Vec<&Row> = self.visible.iter().map(|i| &self.state.rows[*i]).filter(|r| match &scope {

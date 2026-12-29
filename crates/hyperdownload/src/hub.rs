@@ -510,7 +510,7 @@ mod tests {
 
     async fn engine(data: &Path) -> Arc<Engine> {
         use hd_torrent::engine::{EngineConfig, StorageMode};
-        Engine::start(EngineConfig { data_dir: data.join("torrent"), default_download_dir: data.join("down"), storage: StorageMode::Disk, listen_port: 0 },
+        Engine::start(EngineConfig { data_dir: data.join("torrent"), default_download_dir: data.join("down"), storage: StorageMode::Disk, listen_port: 0, ..Default::default() },
             Arc::new(|_| {})).await.unwrap()
     }
 

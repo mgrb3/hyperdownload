@@ -197,10 +197,12 @@ impl Downloads {
         let mut count = 0;
         let mut total = 0u64;
         let mut clearable = false;
+        let mut retryable = false;
         for row in self.visible.iter().map(|i| &self.state.rows[*i]).filter(|r| r.group() == group) {
             count += 1;
             total = total.saturating_add(row.total);
             clearable |= row.state == Filter::Finished;
+            retryable |= row.state == Filter::Failed && row.toggle().is_some();
         }
         let mut text = format!("{} · {count}", group.label());
         if group == Filter::Finished && total > 0 { text.push_str(&format!(" · {}", bytes(total))); }
@@ -209,13 +211,16 @@ impl Downloads {
             .when(clearable, |d| d.child(button("clear", "Remove finished entries and keep files", p)
                 .h(rems(1.75)).px(space::XS).child("Clear list")
                 .on_click(cx.listener(|v, _, window, cx| v.confirm(Remove::Finished, window, cx)))))
+            .when(retryable, |d| d.child(button("retry-all", "Retry failed downloads", p)
+                .h(rems(1.75)).px(space::XS).child("Retry all")
+                .on_click(cx.listener(|v, _, _, cx| v.retry_failed(cx)))))
     }
 
     fn row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.look.palette;
         let r = &self.state.rows[self.visible[ix]];
         let first = ix == 0 || self.state.rows[self.visible[ix - 1]].group() != r.group();
-        let show_header = first && (self.filter == Filter::All || self.filter == Filter::Finished);
+        let show_header = first && matches!(self.filter, Filter::All | Filter::Finished | Filter::Failed);
         let selected = self.selected.contains(&r.gid);
         let cursor = self.cursor.as_ref() == Some(&r.gid) && self.focus.is_focused(window);
         let caption = r.caption();
@@ -244,7 +249,12 @@ impl Downloads {
                 })));
         }
         if let Some((word, _)) = r.toggle() {
-            let glyph = match r.state { Filter::Paused | Filter::Queued => I::Play, Filter::Seeding => I::Square, _ => I::Pause };
+            let glyph = match r.state {
+                Filter::Paused | Filter::Queued => I::Play,
+                Filter::Failed => I::RotateCw,
+                Filter::Seeding => I::Square,
+                _ => I::Pause,
+            };
             let gid = r.gid.clone();
             actions = actions.child(button(word, format!("{word} · Space"), p).size(rems(1.875))
                 .child(Icon::new(glyph).size(icon::MD).text_color(p.secondary))

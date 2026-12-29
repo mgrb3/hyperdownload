@@ -1,0 +1,212 @@
+{
+  "extDescription": {
+    "message": "Передає завантаження з браузера до hyperdownload — менеджера завантажень rustyfiles: кілька з'єднань, призупинення та відновлення.",
+    "description": "Опис розширення, який відображається в браузері та магазинах додатків."
+  },
+  "takeOverDownloads": {
+    "message": "Передавати завантаження",
+    "description": "Підпис прапорця у спливному вікні для ввімкнення або вимкнення автоматичного передавання завантажень."
+  },
+  "leaveSmallerThanMb": {
+    "message": "Залишати браузеру файли, менші за (МБ)",
+    "description": "Підпис поля мінімального розміру файлу в мегабайтах у спливному вікні."
+  },
+  "excludedSitesLabel": {
+    "message": "Сайти, завантаження з яких залишати браузеру (по одному в рядку)",
+    "description": "Підпис над текстовим полем зі списком виключених сайтів."
+  },
+  "altClickHint": {
+    "message": "Утримуй Alt під час натискання посилання, щоб завантажити файл у браузері.",
+    "description": "Підказка про те, як обійти передавання завантаження за допомогою Alt."
+  },
+  "lastDownloadsHeading": {
+    "message": "Останні завантаження",
+    "description": "Заголовок над журналом останніх рішень щодо завантажень."
+  },
+  "nothingYet": {
+    "message": "Поки що нічого.",
+    "description": "Текст, який відображається, коли журнал останніх завантажень порожній."
+  },
+  "stateConnected": {
+    "message": "Підключено · hyperdownload",
+    "description": "Статус підключення, коли hyperdownload відповідає без номера версії."
+  },
+  "stateConnectedVersion": {
+    "message": "Підключено · hyperdownload $VERSION$",
+    "description": "Статус підключення, коли hyperdownload відповідає із зазначенням версії.",
+    "placeholders": {
+      "version": {
+        "content": "$1",
+        "example": "0.2.1"
+      }
+    }
+  },
+  "stateNotConnected": {
+    "message": "Немає з'єднання: установи hyperdownload через rustyfiles (Налаштування › Додатки)",
+    "description": "Статус підключення, коли не вдається зв'язатися з нативним застосунком."
+  },
+  "contextMenuDownload": {
+    "message": "Завантажити через hyperdownload",
+    "description": "Пункт контекстного меню для завантаження посилань, зображень, відео та аудіо."
+  },
+  "fallbackDownloadName": {
+    "message": "завантаження",
+    "description": "Назва за замовчуванням у журналі, якщо невідомі ім'я файлу та назва сайту."
+  },
+  "errorNoAnswer": {
+    "message": "немає відповіді",
+    "description": "Помилка, яка відображається, коли нативний застосунок завершує роботу без відповіді."
+  },
+  "logTaken": {
+    "message": "передано до hyperdownload",
+    "description": "Запис у журналі, коли завантаження автоматично передано до hyperdownload."
+  },
+  "logTakenFromMenu": {
+    "message": "передано до hyperdownload (через меню)",
+    "description": "Запис у журналі, коли завантаження надіслано через контекстне меню."
+  },
+  "logNotTakenFromMenu": {
+    "message": "не передано через меню: $ERROR$",
+    "description": "Запис у журналі, коли не вдалося надіслати завантаження через контекстне меню.",
+    "placeholders": {
+      "error": {
+        "content": "$1",
+        "example": "програму не запущено"
+      }
+    }
+  },
+  "logAlreadyDownloading": {
+    "message": "вже завантажується (це посилання натиснули повторно)",
+    "description": "Запис у журналі, коли повторне натискання того самого посилання проігноровано."
+  },
+  "logLeftToBrowser": {
+    "message": "залишено браузеру: $REASON$",
+    "description": "Запис у журналі, коли завантаження залишено браузеру.",
+    "placeholders": {
+      "reason": {
+        "content": "$1",
+        "example": "малий файл"
+      }
+    }
+  },
+  "reasonAltHeld": {
+    "message": "утримувався Alt",
+    "description": "Причина, з якої завантаження залишилося в браузері: під час натискання утримували Alt."
+  },
+  "reasonSaveAs": {
+    "message": "вибрано «Зберегти як»",
+    "description": "Причина, з якої завантаження залишилося в браузері: користувач вибрав команду «Зберегти як»."
+  },
+  "reasonExcludedSite": {
+    "message": "сайт залишено браузеру",
+    "description": "Причина, з якої завантаження залишилося в браузері: сайт є у списку виключень."
+  },
+  "reasonFormPost": {
+    "message": "отримано у відповідь на надсилання форми",
+    "description": "Причина, з якої завантаження залишилося в браузері: сервер надіслав його у відповідь на POST-запит форми."
+  },
+  "reasonSmallFile": {
+    "message": "малий файл",
+    "description": "Причина, з якої завантаження залишилося в браузері: його розмір менший за встановлений мінімум."
+  },
+  "takeOverMagnets": {
+    "message": "Передавати magnet-посилання",
+    "description": "Popup checkbox label: a magnet link clicked on a page goes to hyperdownload."
+  },
+  "logTakenMagnet": {
+    "message": "передано до hyperdownload (magnet-посилання)",
+    "description": "Log entry status when a clicked magnet link was handed to hyperdownload."
+  },
+  "slowMode": {
+    "message": "Повільний режим",
+    "description": "Popup switch: downloads run at the slow limit while it is on."
+  },
+  "slowModeLimit": {
+    "message": "Повільний режим ($LIMIT$)",
+    "description": "Popup switch, with the speed limit slow mode sets.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "1.0 MB/s"
+      }
+    }
+  },
+  "downloadsHeading": {
+    "message": "Завантаження",
+    "description": "Popup heading above the unfinished downloads."
+  },
+  "moreDownloads": {
+    "message": "і ще $COUNT$",
+    "description": "Popup line below the list when there are more unfinished downloads than it shows.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "5"
+      }
+    }
+  },
+  "statusPaused": {
+    "message": "призупинено",
+    "description": "State of a paused download."
+  },
+  "statusWaiting": {
+    "message": "очікує",
+    "description": "State of a download that waits for its turn."
+  },
+  "statusFailed": {
+    "message": "помилка",
+    "description": "State of a failed download, when no reason is known."
+  },
+  "pauseAll": {
+    "message": "Призупинити все",
+    "description": "Button that pauses every download."
+  },
+  "openDownloads": {
+    "message": "Відкрити",
+    "description": "Button that opens the Downloads page of rustyfiles."
+  },
+  "resumeAll": {
+    "message": "Відновити все",
+    "description": "Button that resumes every paused download."
+  },
+  "pause": {
+    "message": "Призупинити",
+    "description": "Button that pauses one download."
+  },
+  "resume": {
+    "message": "Відновити",
+    "description": "Button that resumes one download."
+  },
+  "retry": {
+    "message": "Повторити",
+    "description": "Button that tries a failed download again."
+  },
+  "dismiss": {
+    "message": "Прибрати зі списку",
+    "description": "Tooltip of the button that takes a failed download off the list."
+  },
+  "showInMenu": {
+    "message": "Показувати в контекстному меню",
+    "description": "Popup checkbox label for the entry in the browser's right-click menu."
+  },
+  "skipPrivateWindows": {
+    "message": "Залишати приватні вікна браузеру",
+    "description": "Popup checkbox label: downloads of private windows are not taken."
+  },
+  "skippedTypesLabel": {
+    "message": "Типи файлів, які залишати браузеру",
+    "description": "Popup label above the list of file extensions."
+  },
+  "excludeThisSite": {
+    "message": "Виключити цей сайт",
+    "description": "Popup button that adds the site of the open tab to the list left to the browser."
+  },
+  "clearLog": {
+    "message": "Очистити",
+    "description": "Popup button that empties the list of last downloads."
+  },
+  "reasonFileType": {
+    "message": "тип файлу залишено браузеру",
+    "description": "Reason a download stayed in the browser because its file type is in the list."
+  }
+}

@@ -165,7 +165,10 @@ fn get_once(cfg: &ProxyConfig, agent: &ureq::Agent, url: &str, req: &Request, co
     if let Some(v) = &req.user_agent {
         r = r.header("User-Agent", v);
     }
-    r.call().map_err(|e| Fail::Again(e.to_string()))
+    r.call().map_err(|e| match e {
+        ureq::Error::TooManyRedirects => Fail::Useless("too many redirects".into()),
+        e => Fail::Again(e.to_string()),
+    })
 }
 
 /// A header's value. Bytes beyond ASCII are read as UTF-8 when they are that, else as Latin-1: servers do send a name like

@@ -53,6 +53,25 @@ pub struct EngineConfig {
     pub default_download_dir: PathBuf,
     pub storage: StorageMode,
     pub listen_port: u16,
+    pub enable_dht: bool,
+    pub enable_lpd: bool,
+    pub enable_listen: bool,
+    pub enable_upnp: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            default_download_dir: PathBuf::new(),
+            storage: StorageMode::Disk,
+            listen_port: 6891,
+            enable_dht: true,
+            enable_lpd: true,
+            enable_listen: true,
+            enable_upnp: true,
+        }
+    }
 }
 
 /// `/api/state` yanıtına eklenecek platforma özgü alanlar (ör. harici oynatıcılar).
@@ -349,16 +368,17 @@ impl Engine {
             restore_paused: window_mode,
             default_storage_factory: window_mode
                 .then(|| WindowStorageFactory::new(window.clone()).boxed()),
-            listen: Some(ListenerOptions {
+            listen: cfg.enable_listen.then(|| ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
                 listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-                enable_upnp_port_forwarding: true,
+                enable_upnp_port_forwarding: cfg.enable_upnp,
                 ..Default::default()
             }),
+            disable_local_service_discovery: !cfg.enable_lpd,
             client_name_and_version: Some(format!("torwatch {}", env!("CARGO_PKG_VERSION"))),
             // the DHT's state in this engine's own data folder: the library's default is one file for every program on the PC, and a
             // second engine (a portable copy beside the installed one, a test while it runs) failed to start on it
-            dht: Some(librqbit::DhtSessionConfig {
+            dht: cfg.enable_dht.then(|| librqbit::DhtSessionConfig {
                 persistence: Some(librqbit::dht::DhtPersistenceConfig { config_filename: Some(data_dir.join("dht.json")), ..Default::default() }),
                 ..Default::default()
             }),

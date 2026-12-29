@@ -124,7 +124,16 @@ fn serve(args: &[String]) {
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     rt.block_on(async move {
         let engine = match Engine::start(
-            EngineConfig { data_dir: data.join("torrent"), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: options.port() },
+            EngineConfig {
+                data_dir: data.join("torrent"),
+                default_download_dir: downloads.clone(),
+                storage: StorageMode::Disk,
+                listen_port: options.port(),
+                enable_dht: options.flag("enable-dht", true),
+                enable_lpd: options.flag("bt-enable-lpd", true),
+                enable_listen: options.flag("hd-bt-listen", true),
+                enable_upnp: options.flag("hd-enable-upnp", true),
+            },
             Arc::new(|_| {}),
         )
         .await

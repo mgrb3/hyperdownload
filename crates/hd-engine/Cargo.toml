@@ -3,6 +3,7 @@ name = "hd-engine"
 description = "hyperdownload's download engine: several connections per file, pause, resume"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
