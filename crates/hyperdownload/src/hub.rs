@@ -197,6 +197,13 @@ impl Hub {
             let mut ended = |phase| self.ended.lock().unwrap().push(EndedJob { name: l.name.clone(), sha256: l.sha256.clone(), limit: l.limit,
                 gid: l.gid, url: l.url.clone(), link: link.clone(), dir: l.dir.clone(), target: l.target.clone(), phase });
             match l.status.as_str() {
+                // (it was finished, and the program ended before the list said so: the file has its name and nothing unfinished is
+                // beside it. It was downloaded a second time, beside the first)
+                "paused" | "active" if l.target.as_deref().is_some_and(|t| t.is_file() && !hd_engine::part_of(t).exists()) => {
+                    let target = l.target.clone().unwrap_or_default();
+                    let _ = std::fs::remove_file(state_of(&target));
+                    ended(Phase::Done(target));
+                }
                 "paused" | "active" => {
                     let has_state = l.target.as_deref().is_some_and(|t| state_of(t).exists());
                     // (a drive that is not there now may come back with everything on it)
@@ -676,6 +683,34 @@ mod tests {
         assert!(std::fs::read(down.join("f.bin")).unwrap() == *file);
         assert_eq!(std::fs::read_dir(&down).unwrap().count(), 1, "nothing beside it");
         assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+        engine.shutdown().await;
+    }
+
+    /// Killed in the seconds between the end of a download and the next save of the list: the file was fetched again, as "f (1).bin".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_download_that_was_finished_is_not_fetched_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, down) = (tmp.path().to_path_buf(), tmp.path().join("down"));
+        let engine = engine(&data).await;
+        let (at, file) = serve("\"v1\"");
+        let first = Hub::new("t".into(), data.clone(), down.clone(), engine.clone());
+        let gid = first.add_http(Request { url: format!("{at}/f.bin"), dir: down.clone(), connections: 2, ..Default::default() }, false, false, 0, false);
+        first.advance().await;
+        until("its file", || first.http(gid).unwrap().own_target().is_some()).await;
+        first.save();
+        first.closing.store(true, Ordering::SeqCst);
+        until("all of it", || matches!(first.http(gid).unwrap().phase(), Phase::Done(_))).await;
+        assert_eq!(listed(&data)[0]["status"], "active", "the list does not know it yet");
+        // (ended between giving the file its name and taking the state away)
+        std::fs::write(state_of(&down.join("f.bin")), "{}").unwrap();
+
+        let second = Hub::new("t".into(), data.clone(), down.clone(), engine.clone());
+        second.advance().await;
+        second.save();
+        assert_eq!(listed(&data)[0]["status"], "complete");
+        assert!(second.http_jobs().is_empty());
+        assert!(std::fs::read(down.join("f.bin")).unwrap() == *file);
+        assert_eq!(std::fs::read_dir(&down).unwrap().count(), 1, "nothing beside it");
         engine.shutdown().await;
     }
 

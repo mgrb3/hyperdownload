@@ -108,7 +108,9 @@ impl Downloads {
                     cx.notify();
                 })));
         }
-        Some(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu).into_any_element())
+        // (above the button: it was pushed up from the window's edge until "Shut down" lay under the pointer, and a double click chose it)
+        let above = point(at.x, at.y - px(24.));
+        Some(anchored().anchor(Anchor::BottomLeft).position(above).snap_to_window_with_margin(px(8.)).child(menu).into_any_element())
     }
 
     pub fn finish_banner(&self, cx: &Context<Self>) -> Option<Div> {
