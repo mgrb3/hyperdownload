@@ -73,6 +73,15 @@ fn proxy_at(address: &str, username: Option<&str>, password: Option<&str>) -> Re
     }
     let full = if address.contains("://") { address.to_string() } else { format!("http://{address}") };
     let parsed = Proxy::new(&full).map_err(bad)?;
+    // (a port that is none was left out without a word, and the scheme's own was used)
+    let place = full.split("://").nth(1).unwrap_or_default().split('/').next().unwrap_or_default();
+    let place = place.rsplit('@').next().unwrap_or_default();
+    if let Some((host, port)) = place.rsplit_once(':')
+        && (!host.contains(':') || host.ends_with(']'))
+        && !port.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return Err("the proxy's port is not a number from 1 to 65535".into());
+    }
     let protocol = if parsed.protocol() == ProxyProtocol::Socks5 { ProxyProtocol::Socks5h } else { parsed.protocol() };
     let mut p = Proxy::builder(protocol).host(parsed.host()).port(parsed.port());
     if let Some(name) = username.or(parsed.username()) {
@@ -130,10 +139,10 @@ fn is_this_computer(host: &str) -> bool {
 }
 
 /// Whether `host` is in a list as Windows keeps it (`ProxyOverride`): `;` between the entries, `*` for anything, `<local>` for the
-/// names without a dot.
+/// names without a dot. A `,` is taken for a `;`: other programs use it, and the settings ask for it.
 fn bypassed(host: &str, list: &str) -> bool {
     let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
-    list.split(';').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|e| match e.as_str() {
+    list.split([';', ',']).map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|e| match e.as_str() {
         "<local>" => !host.contains(['.', ':']),
         _ => matches(e.as_bytes(), host.as_bytes()),
     })
@@ -242,6 +251,15 @@ mod tests {
             assert!(!bypassed(host, list), "{host}");
         }
         assert!(!bypassed("example.com", ""));
+        for host in ["localhost", "nas.local", "127.0.0.1"] {
+            assert!(bypassed(host, "localhost, *.local,127.0.0.1"), "{host}");
+        }
+        for url in ["http://a:99999", "a:0", "socks5://me:pw@a:x", "http://[::1]:70000"] {
+            assert!(check(&manual(url, "")).is_err(), "{url}");
+        }
+        for url in ["a", "a:8080", "http://me:p:w@a:1/", "http://[::1]:8080", "http://[::1]"] {
+            assert!(check(&manual(url, "")).is_ok(), "{url}");
+        }
         let cfg = manual("127.0.0.1:1", "192.168.*");
         assert!(for_address(&cfg, "http://192.168.1.5/f").unwrap().is_none());
         assert!(for_address(&cfg, "https://example.com/f").unwrap().is_some());
