@@ -190,6 +190,8 @@ const LITTLE: u64 = 64 * 1024;
 const BUF: usize = 256 * 1024;
 /// How long a pause or a cancel waits for the connections to end by themselves.
 const LEAVE_AFTER: Duration = Duration::from_millis(500);
+/// How long the first stream waits at a piece another connection holds without an answer yet, before it is let go for another piece.
+const HOLD_STREAM: Duration = Duration::from_secs(5);
 /// How often something that waits for the network looks whether it was paused or cancelled.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
@@ -1383,11 +1385,16 @@ fn gives_up(tries: u32, since_progress: Duration, has_part: bool, answered: bool
     }
 }
 
-/// Writes down a try that brought nothing; true when the download is given up with it.
-fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool) -> bool {
+/// Writes down a try that brought nothing; true when the download is given up with it (`at_once`: whatever the count of tries).
+/// Once it is given up the reason stays: a connection that ended a moment later put its own in the place of the server's refusal, and
+/// an expired address was then not asked of its link again.
+fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool, at_once: bool) -> bool {
+    if b.gave_up {
+        return true;
+    }
     b.last_error = Some(error);
     b.trying_again = true;
-    b.gave_up |= gives_up(tries, b.progress_at.elapsed(), b.done() > 0, answered);
+    b.gave_up = at_once || gives_up(tries, b.progress_at.elapsed(), b.done() > 0, answered);
     b.refused = b.gave_up && answered;
     b.gave_up
 }
@@ -1402,6 +1409,8 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
         None => (None, None),
     };
     let mut initial_at: u64 = 0;
+    // since when the first stream waits for the piece it has reached
+    let mut held: Option<Instant> = None;
     let mut counted = true;
     // this connection's tries in a row that brought (next to) nothing
     let mut tries = 0;
@@ -1424,6 +1433,14 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                 }
                 break;
             }
+            // The first stream has reached a piece that another connection took and has nothing of yet. Its request may be refused (a server
+            // that gives one connection only), and this stream is then all there is: it is not let go before that is known.
+            let taken = |b: &Book| (0..b.pieces.len()).any(|i| b.busy[i] && b.pieces[i].done == 0 && !b.pieces[i].finished() && b.pieces[i].start == initial_at);
+            if claimed_ix.is_none() && initial.is_some() && taken(&b) && held.get_or_insert_with(Instant::now).elapsed() < HOLD_STREAM {
+                drop(shared.changed.wait_timeout(b, Duration::from_millis(20)).unwrap());
+                continue;
+            }
+            held = None;
             let ix = if let Some(ix) = claimed_ix.take() {
                 ix
             } else {
@@ -1477,8 +1494,8 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                             (true, false)
                         } else {
                             tries += 1;
-                            b.gave_up |= matches!(f, Fail::Refused(_)) && !throttle;
-                            (false, failed_try(&mut b, f.to_string(), tries, matches!(f, Fail::Refused(_) | Fail::Useless(_))))
+                            let at_once = matches!(f, Fail::Refused(_)) && !throttle;
+                            (false, failed_try(&mut b, f.to_string(), tries, matches!(f, Fail::Refused(_) | Fail::Useless(_)), at_once))
                         }
                     };
                     release();
@@ -1564,12 +1581,14 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
             Some(e) if got < LITTLE => {
                 tries += 1;
                 let Some(mut b) = shared.book_of(run) else { return };
-                Some(failed_try(&mut b, e, tries, false))
+                Some(failed_try(&mut b, e, tries, false, false))
             }
             Some(e) => {
                 tries = 0;
                 let Some(mut b) = shared.book_of(run) else { return };
-                b.last_error = Some(e);
+                if !b.gave_up {
+                    b.last_error = Some(e);
+                }
                 None
             }
             None => {
@@ -1894,6 +1913,15 @@ mod gdrive_tests {
             }
         });
         (port, seen, handle)
+    }
+
+    #[test]
+    fn the_reason_a_download_was_given_up_for_stays() {
+        let mut b = Book::new("https://example.com/f.bin".into(), None, None);
+        assert!(failed_try(&mut b, "refused (410)".into(), 1, true, true));
+        assert!(failed_try(&mut b, "Peer disconnected".into(), 1, false, false));
+        assert_eq!(b.last_error.as_deref(), Some("refused (410)"));
+        assert!(b.refused, "the link is still asked for a new address");
     }
 
     #[test]
