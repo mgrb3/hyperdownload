@@ -290,7 +290,8 @@ fn a_look_at_a_paused_download_gives_its_name_and_size_and_starts_nothing() {
 
 #[test]
 fn a_file_comes_in_pieces_through_several_connections_and_takes_the_servers_name() {
-    let s = serve(9 * MB + 123, Rules { ranges: true, disposition: Some(r#"attachment; filename="büyük dosya.bin""#.into()), ..Default::default() });
+    // (not at full speed: the first connections had the whole file before the last one asked)
+    let s = serve(9 * MB + 123, Rules { ranges: true, rate: 4 * MB as u64, disposition: Some(r#"attachment; filename="büyük dosya.bin""#.into()), ..Default::default() });
     let dir = folder("ranges");
     let d = Download::start(Request { url: url(&s, "file?x=1"), dir: dir.clone(), connections: 4, ..Default::default() });
     let p = done_path(&d);
@@ -1080,6 +1081,21 @@ fn a_server_that_refuses_extra_connections_finishes_on_the_first_stream() {
     let p = done_path(&d);
     assert_eq!(std::fs::read(&p).unwrap(), *s.body);
     assert!(!part_of(&p).exists() && !state_of(&p).exists());
+}
+
+/// The refusals come after the first stream has reached the next piece, which the refused connections still hold: that stream, the only one
+/// the server gives, was let go for another piece, and the download failed.
+#[test]
+fn the_only_stream_a_server_gives_is_kept_while_the_others_wait_for_their_refusal() {
+    let file = Arc::new(body(9 * MB + 123));
+    let whole = file.clone();
+    let (at, _) = scripted(move |head, n| {
+        if n == 0 { return ranged(head, &whole, "\"v1\"", usize::MAX / 2); }
+        thread::sleep(Duration::from_millis(300));
+        plain("403 Forbidden", "", b"")
+    });
+    let d = Download::start(Request { url: format!("{at}/one.bin"), dir: folder("only-stream"), connections: 4, ..Default::default() });
+    assert!(std::fs::read(done_path(&d)).unwrap() == *file);
 }
 
 fn gzipped(plain: &[u8]) -> Vec<u8> {
